@@ -30,7 +30,8 @@ from dynreact.base.impl.ModelUtils import ModelUtils
 from dynreact.base.impl.Scenarios import MidTermScenario, MidTermBenchmark
 from dynreact.base.model import Snapshot, Material, OrderAssignment, Order, EquipmentProduction, ProductionTargets, \
     ProductionPlanning, ObjectiveFunction, Site, LabeledItem, Lot, Process, Equipment, PlannedWorkingShift, \
-    LongTermTargets, MaterialCategory, StorageLevel, LotTimes, ProcessLotCreationSettings, TargetLotSize, EnergyType
+    LongTermTargets, MaterialCategory, StorageLevel, LotTimes, ProcessLotCreationSettings, TargetLotSize, EnergyType, \
+    EnergyKpi
 from dynreact.plugins import Plugins
 from dynreact.auth.authentication import authenticate
 
@@ -1008,34 +1009,37 @@ def energy_services():
         print(f"  Energy service type={energy_type}, status={service.status()}, meta={meta}")
 
 
-def energy_price_services():
-    parser = argparse.ArgumentParser(description="Show available energy cost service providers")
+def energy_kpi_services():
+    parser = argparse.ArgumentParser(description="Show available energy KPI service providers")
     parser.parse_args()
     config = DynReActSrvConfig()
     plugins = Plugins(config)
-    cost_types = plugins.energy_cost_types()
-    for energy_type in cost_types:
-        service = plugins.get_energy_cost_service(energy_type)
+    for service_id, service in plugins.get_energy_kpi_services().items():
+        kpi = service.kpi
+        energy_type = service.energy_type
         meta = None
         try:
             meta = service.service()
         except:
             pass
-        print(f"  Energy cost service type={energy_type}, status={service.status()}, meta={meta}")
+        print(f"  Energy KPI service; KPI={kpi}, energy type={energy_type}, status={service.status()}, meta={meta}")
 
 
-def energy_prices():
+def energy_kpis():
     parser = argparse.ArgumentParser(description="Show available energy cost service providers")
+    parser.add_argument("-k", "--kpi", help="KPI, such as \"energy_price\", \"co2\", or \"renewables_share\".", default="energy_price")
     parser.add_argument("-t", "--type", help="Energy type: electric vs heat. Default: 'electric'", type=_EnergyType, default="electric", choices=[tp.value for tp in _EnergyType])
     parser.add_argument("-st", "--start-time", help="Prediction start time. Default: now", type=str, default="now")
     parser.add_argument("-et", "--end-time", help="Prediction start time. Default: now + 1d", type=str, default="now+1d")
     args = parser.parse_args()
     config = DynReActSrvConfig()
     plugins = Plugins(config)
-    energy_type: EnergyType = args.type.value
-    service = plugins.get_energy_cost_service(energy_type)
-    if service is None:
-        raise Exception(f"Energy price provider not found: {energy_type}")
+    energy_type: EnergyType = args.type
+    energy_kpi: EnergyKpi = args.kpi
+    services = plugins.get_energy_kpi_services(energy_type=energy_type, property=energy_kpi)
+    if services is None or len(services) == 0:
+        raise Exception(f"Energy price provider not found: {energy_type}:{energy_kpi}")
+    service = next(iter(services.values()))
     start = DatetimeUtils.parse_datetime_str(args.start_time).astimezone()
     end = DatetimeUtils.parse_datetime_str(args.end_time).astimezone()
     results = service.data(start, end)

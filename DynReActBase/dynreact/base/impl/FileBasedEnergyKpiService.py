@@ -107,7 +107,7 @@ class FileBasedEnergyKpiService(EnergyKpiService):
         """
         :return: 0: service running, 1: service not available, > 10: custom error codes
         """
-        raise 0 if self._data is not None or os.path.isfile(self._file) else 11
+        return 0 if self._data is not None or os.path.isfile(self._file) else 11
 
     def data(self,start: datetime|None=None, end: datetime|None=None) -> Timeseries | ServiceResultsFailed:
         return self._parse()  # TODO could parse a different file depending on the selected range

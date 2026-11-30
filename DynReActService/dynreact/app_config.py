@@ -71,7 +71,7 @@ class DynReActSrvConfig:
     energy_service: dict[str, str]|None = None
     "Keys: energy types ('electric', 'heat'), values: provider id, such as energy+http://localhost:8051 or energy+simple:"
     energy_cost_service: dict[str, str] | None = None
-    "Keys: energy types ('electric', 'heat'), values: provider id"
+    "Deprecated... Keys: energy types ('electric', 'heat'), values: provider id"
     "Optional energy analysis provider. Preferred values: `default+file:./data/energy_context.json` or `ras+file:./data/config/energy_context.json`."
     energy_kpi_service: Sequence[str]|None = None
     "Note that the order of service urls is important; the index serves as an id for the service"

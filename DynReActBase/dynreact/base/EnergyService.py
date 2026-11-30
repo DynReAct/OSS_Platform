@@ -167,15 +167,18 @@ class EnergyKpiService:
 
     def service(self) -> EnergyKpiServiceMetadata:
         raise NotImplementedError
-
+    
+    @property
     def energy_type(self) -> EnergyType:
         """Examples: \"electric\", \"heat\""""
         return self.service().energy_type
 
-    def property(self) -> EnergyKpi:
+    @property
+    def kpi(self) -> EnergyKpi:
         """Specify the property, such as \"energy_price\""""
         return self.service().property
 
+    @property
     def unit(self) -> str:
         """Specify the unit, such as \"€/MWh\""""
         return self.service().unit

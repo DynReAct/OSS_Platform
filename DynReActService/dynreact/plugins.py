@@ -317,9 +317,9 @@ class Plugins:
             self._energy_kpi_services = results
         services = dict(self._energy_kpi_services)
         if energy_type:
-            services = {sid: s for sid, s in services.items() if s.energy_type() == energy_type}
+            services = {sid: s for sid, s in services.items() if s.energy_type == energy_type}
         if property:
-            services = {sid: s for sid, s in services.items() if s.property() == property}
+            services = {sid: s for sid, s in services.items() if s.kpi == property}
         return services
 
     def load_short_term_planning(self):

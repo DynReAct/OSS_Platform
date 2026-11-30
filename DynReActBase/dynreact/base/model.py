@@ -400,8 +400,8 @@ class EquipmentStatus(Model, Generic[P]):
     "Estimated processing end time after current order or material"
     energy_usage: Mapping[EnergyType, float]|None = None
     "Energy usage by type"
-    energy_costs: Mapping[EnergyType, float] | None = None
-    "Energy costs by type"
+    energy_kpis: Mapping[EnergyKpi, Mapping[EnergyType, float]] | None = None
+    "Energy costs, CO2 emissions, etc., by energy type"
     # @deprecated
     current: str|None = Field(None, deprecated=True)
     # @deprecated
@@ -426,7 +426,15 @@ class EquipmentProduction(Model):
     "Optional target weights per material class in t"
 
 
-EnergyType: TypeAlias = Literal["electric", "heat"]
+EnergyType: TypeAlias = str  # Literal["electric", "heat", ...]
+"""
+An energy type, such as \"electric\" or \"heat\"
+"""
+EnergyKpi: TypeAlias = str   # Literal["energy_price", "specific_co2_emissions", "renewables_share"]
+"""
+An energy-related property used for KPI calculations, such as \"energy_price\", \"specific_co2_emissions\", or
+\"renewables_share\".  
+"""
 
 
 class ObjectiveFunction(Model, extra="allow"):
@@ -439,10 +447,8 @@ class ObjectiveFunction(Model, extra="allow"):
     "The overall objective function value"
     energy_usage: Mapping[EnergyType, float]|None = None
     "Penalty for energy usage by energy type"
-    energy_costs: Mapping[EnergyType, float]|None = None
-    "Penalty for energy costs by energy type."
-    energy_co2_emissions: Mapping[EnergyType, float]|None = None
-    "Penalty for CO2 emissions caused by energy usage"
+    energy_kpi_costs: Mapping[EnergyKpi, Mapping[EnergyType, float]] | None = None
+    "Penalty for energy costs, CO2 emissions, etc., by energy type."
     additive_costs: float|None=None
     """
     The sum of individual components that are monotonously increasing with respect to adding orders; excluding for instance the 
@@ -545,12 +551,12 @@ class ProductionPlanning(Model, Generic[P]):
     "Lots cache (keys: lot id); if not set, the get_lots() method reconstructs the lots"
     energy_usage: Mapping[EnergyType, float]|None = None
     "Estimated total energy usage by energy type"
-    energy_costs: Mapping[EnergyType, float]|None = None
+    energy_kpis: Mapping[EnergyKpi, Mapping[EnergyType, float]] | None = None
     "Estimated total energy costs by energy type"
     energy_usage_unassigned: Mapping[EnergyType, float] | None = None
     "Share of total energy usage from unassigned orders"
-    energy_costs_unassigned: Mapping[EnergyType, float] | None = None
-    "Share of total energy costs from unassigned orders"
+    energy_kpis_unassigned: Mapping[EnergyKpi, Mapping[EnergyType, float]] | None = None
+    "Share of total energy costs (or CO2 emissions, or other KPI value) from unassigned orders"
 
     def get_lots(self, orders: dict[str, Order]|None=None, cache: bool=False) -> dict[int, list[Lot]]:
         """

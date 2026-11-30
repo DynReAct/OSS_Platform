@@ -1,3 +1,4 @@
+import logging
 import multiprocessing
 # https://stackoverflow.com/questions/75996502/module-multiprocessing-has-no-attribute-pool-error
 import multiprocessing.pool
@@ -21,7 +22,8 @@ from dynreact.base.ServiceException import ServiceException
 from dynreact.base.TemporaryRestrictionsProvider import TemporaryRestrictionsProvider
 from dynreact.base.impl.ModelUtils import ModelUtils
 from dynreact.base.model import Snapshot, ProductionPlanning, ProductionTargets, Site, OrderAssignment, Order, \
-    PlannedWorkingShift, Lot, EquipmentStatus, Lot, Equipment, EquipmentProduction, ObjectiveFunction, PlannedWorkingShift, EnergyType
+    PlannedWorkingShift, Lot, EquipmentStatus, Lot, Equipment, EquipmentProduction, ObjectiveFunction, \
+    PlannedWorkingShift, EnergyType, EnergyKpi
 from dynreact.base.model_timeseries import MemoryTimeseries, Timeseries
 from dynreact.lotcreation.TabuParams import TabuParams
 from dynreact.lotcreation.globaltsp import GlobalTspInput
@@ -62,7 +64,7 @@ class TabuSearch(LotsOptimizer):
                  base_lots: list[Lot]|None = None,
                  params: TabuParams|None=None,
                  temporary_restrictions: TemporaryRestrictionsProvider | None = None,
-                 energy_prices: Mapping[EnergyType, EnergyKpiService] | None = None,
+                 energy_kpi_services: Mapping[EnergyKpi, Mapping[EnergyType, EnergyKpiService]] | None = None,
                  energy_services: Mapping[EnergyType, EnergyService] | None = None,
                  shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None = None,
                  **kwargs
@@ -70,7 +72,7 @@ class TabuSearch(LotsOptimizer):
         super().__init__(site, process, costs, snapshot, targets, initial_solution, min_due_date=min_due_date,
                          best_solution=best_solution, history=history, parameters=parameters, performance_models=performance_models,
                          orders_custom_priority=orders_custom_priority, forced_orders=forced_orders, base_lots=base_lots,
-                         energy_prices=energy_prices, energy_services=energy_services,
+                         energy_kpi_services=energy_kpi_services, energy_services=energy_services,
                          temporary_restrictions=temporary_restrictions, shifts=shifts, **kwargs)
         self._params: TabuParams = params if params is not None else TabuParams()
         self._performance_restrictions: list[PerformanceEstimation]|None = None
@@ -82,10 +84,10 @@ class TabuSearch(LotsOptimizer):
         self._initialized: bool = False
         self._tabu_list: set[TabuSwap] = set()
         energy_predictions, energy_price_curves = TabuSearch._init_energy_settings(self._plants, self._orders, snapshot.timestamp,
-                                                        self._targets.period, energy_services, energy_prices)
+                                                        self._targets.period, energy_services, energy_kpi_services)
         # keys: energy type, equipment, order
         self._energy_predictions: Mapping[EnergyType, Mapping[int, Mapping[str, EnergyPrediction]]]|None = energy_predictions
-        self._energy_price_curves: Mapping[EnergyType, Timeseries]|None = energy_price_curves
+        self._energy_price_curves: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]]|None = energy_price_curves
         self._allocator: LotsAllocator = LotsAllocator(process, self._plants, self._orders, self._snapshot, self._costs,
                                               self._targets, self._params, self._total_priority, self._forbidden_assignments, self._forced_orders, self._previous_orders,
                                               self._base_lots, self._base_lot_weights,  self._base_assignments, self._main_category,self._orders_custom_priority,
@@ -165,7 +167,7 @@ class TabuSearch(LotsOptimizer):
     def _init_energy_settings(plants: Mapping[int, Equipment], orders_dict: dict[str, Order]|None,
                               snapshot: datetime, target_period: tuple[datetime, datetime],
                               energy_services: Mapping[EnergyType, EnergyService] | None,
-                              energy_prices: Mapping[EnergyType, EnergyKpiService] | None):
+                              energy_kpi_services: Mapping[EnergyKpi, Mapping[EnergyType, EnergyKpiService]] | None):
         if not energy_services or not orders_dict:
             return None, None
         orders = orders_dict.values()
@@ -185,18 +187,23 @@ class TabuSearch(LotsOptimizer):
                 pred_by_type[equipment] = result_by_order
             energy_predictions[energy_type] = pred_by_type
 #        self._energy_predictions = energy_predictions
-        if not energy_prices:
+        if not energy_kpi_services:
             return energy_predictions, None
         # TODO end time is not exact...
         start, end = target_period
-        energy_price_curves = {}
-        for energy_type, energy_cost_service in energy_prices.items():
-            prices = energy_cost_service.data(start, end)
-            if isinstance(prices, ServiceResultsFailed):
-                raise ServiceException(prices.reason, reason=f"Failed to determine energy prices for energy type {energy_type}: {prices.message}")
-            if len(prices) == 0:
-                raise ServiceException(404, reason=f"No prices found for energy type {energy_type}, received empty response")
-            energy_price_curves[energy_type] = prices
+        energy_price_curves: dict[EnergyKpi, dict[EnergyType, Timeseries]] = {}
+        for energy_kpi, kpi_services in energy_kpi_services.items():
+            for energy_type, energy_cost_service in kpi_services.items():
+                prices = energy_cost_service.data(start, end)
+                if isinstance(prices, ServiceResultsFailed):
+                    raise ServiceException(prices.reason, reason=f"Failed to determine {energy_kpi} for energy type {energy_type}: {prices.message}")
+                if len(prices) == 0:
+                    #raise ServiceException(404, reason=f"No {energy_kpi} found for energy type {energy_type}, received empty response")
+                    logging.getLogger(__name__).warning(f"No {energy_kpi} found for energy type {energy_type}, received empty response")
+                    continue
+                if energy_kpi not in energy_price_curves:
+                    energy_price_curves[energy_kpi] = {}
+                energy_price_curves[energy_kpi][energy_type] = prices
         return energy_predictions, energy_price_curves
 
     def run(self, max_iterations: int|None = None, debug: bool=False, continued: bool=False) -> LotsOptimizationState:
@@ -319,10 +326,9 @@ class TabuSearch(LotsOptimizer):
                 if max_iterations_without_shuffle >= 30:
                     max_iterations_without_shuffle = int(3*max_iterations_without_shuffle/4)
                 # perform random shuffle of orders with high swap probability
-                new_planning: ProductionPlanning = self._shuffle(self._state.current_solution, TabuList)
+                new_planning, target_vbest0 = self._shuffle(self._state.current_solution, TabuList)
                 nlots = new_planning.get_num_lots()
                 vbest = new_planning
-                target_vbest0 = self._costs.process_objective_function(new_planning)
                 target_vbest = target_vbest0.total_value  # or target_sval?
                 self._state.current_solution = vbest
                 self._state.current_object_value = target_vbest0
@@ -451,7 +457,7 @@ class TabuSearch(LotsOptimizer):
         self._assignment_costs_by_oder = assignment_costs_by_oder
         self._logistic_costs_by_oder = logistic_costs_by_oder
 
-    def _shuffle(self, current_solution: ProductionPlanning, TabuList: set[TabuSwap]) -> ProductionPlanning:
+    def _shuffle(self, current_solution: ProductionPlanning, TabuList: set[TabuSwap]) -> tuple[ProductionPlanning, ObjectiveFunction]:
         lots: dict[int, list[Lot]] = current_solution.get_lots()
         all_lots = (lot for lot_list in lots.values() for lot in lot_list)
         self._init_assignment_and_log_costs()
@@ -524,8 +530,7 @@ class TabuSearch(LotsOptimizer):
                     lst = orders_by_plant[other_eq]
                     if order1 in lst:
                         lst.remove(order1)
-        new_planning: ProductionPlanning = self._allocator.optimize_lots(order_plant_assignment)[0]
-        return new_planning
+        return self._allocator.optimize_lots(order_plant_assignment)
 
     def FindNextStep(self, planning: ProductionPlanning, TabuList: set[Any], pool: multiprocessing.pool.Pool|None, worker_cnt: int) -> tuple[TabuSwap, ProductionPlanning, ObjectiveFunction]:
         # sl1 = list(sol.values())  # order plant assignments
@@ -603,14 +608,14 @@ class LotsAllocator:
                     shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None, equipment_start_times: Mapping[int, datetime],
                    # keys: energy type, equipment, order
                     energy_predictions: Mapping[EnergyType, Mapping[int, Mapping[str, EnergyPrediction]]] | None = None,
-                    energy_price_curves: Mapping[EnergyType, Timeseries] | None = None,
-                    energy_costs_default: Mapping[EnergyType, float]|None=None):
+                    energy_price_curves: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]] | None = None,
+                    energy_costs_default: Mapping[EnergyKpi, Mapping[EnergyType, float]]|None=None):
         self._process = process
         self._plants = plants
         self._orders = orders
+        self._targets = targets
         self._snapshot = snapshot
         self._costs = costs
-        self._targets = targets
         self._params = params
         self._forbidden_assignments = forbidden_assignments
         self._total_priority = total_priority
@@ -625,7 +630,7 @@ class LotsAllocator:
         # keys: energy type, equipment, order
         self._energy_predictions: Mapping[EnergyType, Mapping[int, Mapping[str, EnergyPrediction]]] | None = energy_predictions \
                 if energy_predictions is not None and len(energy_predictions) > 0 else None
-        self._energy_price_curves: Mapping[EnergyType, Timeseries] | None = energy_price_curves \
+        self._energy_price_curves: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]] | None = energy_price_curves \
                 if energy_price_curves is not None and len(energy_price_curves) > 0 else None
         self._energy_costs_default = energy_costs_default
         # keys: equipment id; material class id
@@ -710,11 +715,11 @@ class LotsAllocator:
             bound_factor = 0 if num_orders < 5 else 1 if num_orders >= 10 else 0.25 + (num_orders - 5) / 5 * 0.75
         elif bound_factor < 0:
             bound_factor = 0
-        energy_prices: Mapping[EnergyType, Timeseries] | None = self._energy_price_curves
-        energy_predictions: Mapping[EnergyType,Mapping[str, EnergyPrediction]] | None = None
-        energy_costs_default = self._energy_costs_default
+        energy_prices: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]] | None = self._energy_price_curves
+        energy_predictions: Mapping[EnergyType, Mapping[str, EnergyPrediction]] | None = None
+        energy_costs_default: Mapping[EnergyKpi, Mapping[EnergyType, float]] = self._energy_costs_default
         has_energy: bool = False
-        energy_costs_factor: float|None = self._params.energy_costs_penalty
+        energy_costs_factor: Mapping[EnergyKpi, float] = self._params.energy_costs_penalty
         if self._energy_predictions is not None and self._energy_price_curves is not None:
             energy_predictions = {et: pred[plant_id] for et, pred in self._energy_predictions.items() if plant_id in pred and len(pred[plant_id]) > 0}
             energy_prices = self._energy_price_curves
@@ -1011,7 +1016,7 @@ class LotsAllocator:
         if self._energy_predictions is not None:
             # Note: this will take into account the unchanged energy state of equipment not affected by the swap,
             # and recalculate the energy costs for other equipment; also unassigned orders energy costs are reevaluated.
-            new_candidate, obj = EnergyUtils.evaluate_process_energy_costs(new_planning, obj, self._snapshot,
+            new_planning, obj = EnergyUtils.evaluate_process_energy_costs(new_planning, obj, self._snapshot,
                         self._energy_predictions, self._energy_price_curves, self._energy_costs_default,
                         self._params.energy_costs_penalty, order_times=order_times)
         return new_planning, obj
@@ -1087,7 +1092,7 @@ class TabuAlgorithm(LotsOptimizationAlgo):
                                   base_lots: dict[int, Lot] | None = None,
                                   temporary_restrictions: TemporaryRestrictionsProvider|None= None,
                                   shifts: Mapping[int, Sequence[PlannedWorkingShift]] | None = None,
-                                  energy_prices: Mapping[EnergyType, EnergyKpiService] | None = None,
+                                  energy_kpi_services: Mapping[EnergyKpi, Mapping[EnergyType, EnergyKpiService]] | None = None,
                                   energy_services: Mapping[EnergyType, EnergyService] | None = None,
                                   **kwargs
                                   ) -> TabuSearch:
@@ -1095,7 +1100,7 @@ class TabuAlgorithm(LotsOptimizationAlgo):
                           best_solution=best_solution, history=history, parameters=parameters, performance_models=performance_models,
                           orders_custom_priority=orders_custom_priority, forced_orders=forced_orders, base_lots=base_lots, params=self._params,
                           temporary_restrictions=temporary_restrictions, shifts=shifts,
-                          energy_prices=energy_prices, energy_services=energy_services, **kwargs)
+                          energy_kpi_services=energy_kpi_services, energy_services=energy_services, **kwargs)
 
 
 class CTabuWorker:
@@ -1211,13 +1216,14 @@ class CTabuWorker:
                                total_priority=planning.total_priority, previous_orders=previous_orders, lots=new_lots)
             total_objectives = costs.process_objective_function(planning_candidate)
             #total_objectives = CostProvider.sum_objectives([self.costs.objective_function(status) for status in plant_status.values()])
-            objective_fct = total_objectives.total_value
             if self.tabu_search._energy_predictions is not None:
+                a = total_objectives.energy_kpi_costs
                 # Note: this will take into account the unchanged energy state of equipment not affected by the swap,
                 # and recalculate the energy costs for other equipment; also unassigned orders energy costs are reevaluated.
                 planning_candidate, total_objectives = EnergyUtils.evaluate_process_energy_costs(planning_candidate, total_objectives, snapshot,
                             self.tabu_search._energy_predictions, self.tabu_search._energy_price_curves, self.tabu_search._energy_costs_default,
                             self.tabu_search._params.energy_costs_penalty, order_times=new_order_times)
+            objective_fct = total_objectives.total_value
             if objective_fct < objective_value:
                 objective_value = objective_fct
                 best_objective = total_objectives

@@ -35,7 +35,7 @@ from dynreact.base.impl.FileResultsPersistence import FileResultsPersistence
 from dynreact.base.impl.FileSnapshotProvider import FileSnapshotProvider
 from dynreact.base.impl.PerformanceModelClient import PerformanceModelClientConfig
 from dynreact.base.impl.SimpleLongTermPlanning import SimpleLongTermPlanning
-from dynreact.base.model import Site, EnergyType
+from dynreact.base.model import Site, EnergyType, EnergyKpi
 
 from dynreact.app_config import DynReActSrvConfig
 from dynreact.base.monitoring import MetricsPersistence
@@ -303,7 +303,7 @@ class Plugins:
         return self._energy_cost_services.get(energy_type)
         """
 
-    def get_energy_kpi_services(self, energy_type: str|None=None, property: str|None=None) -> Mapping[str, EnergyKpiService]:
+    def get_energy_kpi_services(self, energy_type: EnergyType|None=None, property: EnergyKpi|None=None) -> Mapping[str, EnergyKpiService]:
         if self._energy_kpi_services is None:
             results = {}
             if self._config.energy_kpi_service is not None:
@@ -321,7 +321,6 @@ class Plugins:
         if property:
             services = {sid: s for sid, s in services.items() if s.property() == property}
         return services
-
 
     def load_short_term_planning(self):
         uri = self._config.short_term_planning

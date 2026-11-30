@@ -1,15 +1,13 @@
-from bisect import bisect_right
-from datetime import datetime, timedelta
-from typing import Literal, Sequence, Mapping, TypeAlias, Any
+from datetime import datetime
+from typing import Literal, Sequence, Mapping, TypeAlias
 
 import numpy as np
-from pydantic import BaseModel, model_validator
-from typing_extensions import Self
+from pydantic import BaseModel
 
 from dynreact.base.SnapshotProvider import SnapshotProvider
 from dynreact.base.model import Order, Site, Material, EnergyType, EquipmentStatus, ObjectiveFunction, \
-    ProductionPlanning, Snapshot
-from dynreact.base.model_timeseries import MemoryTimeseries, Timeseries
+    ProductionPlanning, Snapshot, EnergyKpi
+from dynreact.base.model_timeseries import Timeseries
 
 
 class EnergyServiceMetadata(BaseModel, use_attribute_docstrings=True, frozen=True):
@@ -154,9 +152,9 @@ class EnergyKpiServiceMetadata(BaseModel, use_attribute_docstrings=True, frozen=
     id: str
     label: str
     description: str|None=None
-    energy_type: str
+    energy_type: EnergyType
     "Energy type, such as \"electric\" or \"heat\""
-    property: str
+    property: EnergyKpi
     "Property/KPI, such as energy_price"
     unit: str = ""
     "the unit, such as \"€/MWh\""
@@ -170,11 +168,11 @@ class EnergyKpiService:
     def service(self) -> EnergyKpiServiceMetadata:
         raise NotImplementedError
 
-    def energy_type(self) -> str:
+    def energy_type(self) -> EnergyType:
         """Examples: \"electric\", \"heat\""""
         return self.service().energy_type
 
-    def property(self) -> str:
+    def property(self) -> EnergyKpi:
         """Specify the property, such as \"energy_price\""""
         return self.service().property
 
@@ -196,12 +194,12 @@ class EnergyUtils:
 
     @staticmethod
     def evaluate_process_energy_costs(planning: ProductionPlanning, objective: ObjectiveFunction, snapshot: Snapshot,
-                                        energy_predictions: Mapping[EnergyType, Mapping[int, Mapping[str, EnergyPrediction]]] | None,
-                                        energy_prices: Mapping[EnergyType, Timeseries] | None,
-                                        default_energy_price: Mapping[EnergyType, float],
-                                        energy_costs_factor: float | None,
-                                        order_times: Mapping[str, tuple[datetime, datetime]]|None = None
-                                        ) -> tuple[ProductionPlanning, ObjectiveFunction]:
+                                      energy_predictions: Mapping[EnergyType, Mapping[int, Mapping[str, EnergyPrediction]]] | None,
+                                      energy_properties: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]] | None,
+                                      default_energy_price: Mapping[EnergyKpi, Mapping[EnergyType, float]],
+                                      energy_costs_factor: Mapping[EnergyKpi, float] | None,
+                                      order_times: Mapping[str, tuple[datetime, datetime]]|None = None
+                                      ) -> tuple[ProductionPlanning, ObjectiveFunction]:
         """
         Assumptions:
             * planning.lots is set, and lot times are provided where possible
@@ -210,26 +208,34 @@ class EnergyUtils:
             objective:
             snapshot:
             energy_predictions:
-            energy_prices:
+            energy_properties:
             energy_costs_factor:
-            default_energy_price: in €/MWh (or other currency unit/MWh)
+            default_energy_price:
             order_times: optional, but recommended. If not set, times will be deduced from ?
         Returns:
              the modified planning and objective objects
         """
         if planning.lots is None:
             raise ValueError("Lots not set in planning object")
-        if not energy_predictions:
+        if energy_predictions is None:
             return planning, objective
         _empty = tuple()
         unassigned_orders: list[str] = []
         for eq, status in planning.equipment_status.items():
             # energy costs have been evaluated already for this equipment => common case in mtp solver, when the equipment is not affected by a swap
-            if status.energy_costs is not None:
-                if objective.energy_costs is None:
-                    objective.energy_costs = {}
-                for e_type, costs in status.energy_costs.items():
-                    objective.energy_costs[e_type] = objective.energy_costs.get(e_type, 0.) + costs * energy_costs_factor
+            if status.energy_kpis is not None and energy_costs_factor is not None:
+                if objective.energy_kpi_costs is None:
+                    objective.energy_kpi_costs = {}
+                for kpi, kpi_values in status.energy_kpis.items():
+                    for e_type, kpi_value in kpi_values.items():
+                        if kpi not in energy_costs_factor:
+                            continue
+                        if kpi not in objective.energy_kpi_costs:
+                            objective.energy_kpi_costs[kpi] = {}
+                        obj = kpi_value * energy_costs_factor[kpi]
+                        objective.energy_kpi_costs[kpi][e_type] = objective.energy_kpi_costs[kpi].get(e_type, 0.) + obj
+                        objective.total_value += obj
+                        objective.additive_costs += obj
                 continue
             eq_lots = planning.lots.get(eq, _empty)
             for lot in eq_lots:
@@ -251,20 +257,23 @@ class EnergyUtils:
                 if len(eq_energy_predictions) == 0:
                     eq_energy_predictions = None
                 EnergyUtils.evaluate_equipment_energy_costs(status, objective, lot.orders, lot_order_times,
-                                                    eq_energy_predictions, energy_prices, default_energy_price, energy_costs_factor)
+                                                            eq_energy_predictions, energy_properties, default_energy_price, energy_costs_factor)
         unassigned_orders.extend([ass.order for ass in planning.order_assignments.values() if ass.equipment < 0])
         planning.energy_usage = {}
         planning.energy_usage_unassigned = {}
-        if energy_prices is not None:
-            planning.energy_costs = {}
-            planning.energy_costs_unassigned = {}
+        if energy_properties is not None:
+            planning.energy_kpis = {}
+            planning.energy_kpis_unassigned = {}
         for status in planning.equipment_status.values():
             if status.energy_usage is not None:
                 for e_type, usage in status.energy_usage.items():
                     planning.energy_usage[e_type] = planning.energy_usage.get(e_type, 0.) + usage
-            if status.energy_costs is not None:
-                for e_type, costs in status.energy_costs.items():
-                    planning.energy_costs[e_type] = planning.energy_costs.get(e_type, 0.) + costs
+            if status.energy_kpis is not None:
+                for kpi, kpi_values in status.energy_kpis.items():
+                    for e_type, kpi_value in kpi_values.items():
+                        if kpi not in planning.energy_kpis:
+                            planning.energy_kpis[kpi] = {}
+                        planning.energy_kpis[kpi][e_type] = planning.energy_kpis[kpi].get(e_type, 0.) + kpi_value
         if len(unassigned_orders) > 0:
             for e_type, predictions in energy_predictions.items():
                 unassigned_energy = 0.
@@ -277,59 +286,77 @@ class EnergyUtils:
                 if unassigned_energy > 0:
                     planning.energy_usage[e_type] = planning.energy_usage.get(e_type, 0.) + unassigned_energy
                     planning.energy_usage_unassigned[e_type] = planning.energy_usage_unassigned.get(e_type, 0.) + unassigned_energy
-                    if e_type in default_energy_price:
-                        default_price = default_energy_price[e_type]
-                        costs = default_price * unassigned_energy / 1e3
-                        if planning.energy_costs is not None:
-                            planning.energy_costs[e_type] = planning.energy_costs.get(e_type, 0.) + costs
-                            planning.energy_costs_unassigned[e_type] = planning.energy_costs_unassigned.get(e_type, 0.) + costs
-                        obj = costs * energy_costs_factor
-                        if objective.energy_costs is None:
-                            objective.energy_costs = {}
-                        objective.energy_costs[e_type] = objective.energy_costs.get(e_type, 0.) + obj
-                        objective.total_value += obj
+                    default_prices = {kpi: prices[e_type] for kpi, prices in default_energy_price.items() if e_type in prices}
+                    for kpi, default_price in default_prices.items():
+                        kpi_value = default_price * unassigned_energy
+                        if planning.energy_kpis is not None:
+                            if kpi not in planning.energy_kpis:
+                                planning.energy_kpis[kpi] = {}
+                            planning.energy_kpis[kpi][e_type] = planning.energy_kpis[kpi].get(e_type, 0.) + kpi_value
+                        if planning.energy_kpis_unassigned is not None:
+                            if kpi not in planning.energy_kpis_unassigned:
+                                planning.energy_kpis_unassigned[kpi] = {}
+                            planning.energy_kpis_unassigned[kpi][e_type] = planning.energy_kpis_unassigned[kpi].get(e_type, 0.) + kpi_value
+                        if energy_costs_factor is not None and kpi in energy_costs_factor:
+                            obj = kpi_value * energy_costs_factor[kpi]
+                            if objective.energy_kpi_costs is None:
+                                objective.energy_kpi_costs = {}
+                            if kpi not in objective.energy_kpi_costs:
+                                objective.energy_kpi_costs[kpi] = {}
+                            objective.energy_kpi_costs[kpi][e_type] = objective.energy_kpi_costs[kpi].get(e_type, 0.) + obj
+                            objective.total_value += obj
         return planning, objective
 
     @staticmethod
     def evaluate_equipment_energy_costs(status: EquipmentStatus, objective: ObjectiveFunction|None,
-                              orders: Sequence[str], order_times: Mapping[str, tuple[datetime, datetime]],
-                              energy_predictions: Mapping[EnergyType, Mapping[str, EnergyPrediction]] | None,
-                              energy_prices: Mapping[EnergyType, Timeseries] | None,
-                              default_energy_price: Mapping[EnergyType, float], energy_costs_factor: float | None,
-                              ) -> tuple[EquipmentStatus, ObjectiveFunction|None]:
+                                        orders: Sequence[str], order_times: Mapping[str, tuple[datetime, datetime]],
+                                        energy_predictions: Mapping[EnergyType, Mapping[str, EnergyPrediction]] | None,
+                                        energy_properties: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]],
+                                        default_energy_price: Mapping[EnergyKpi, Mapping[EnergyType, float]],
+                                        energy_costs_factor: Mapping[EnergyKpi, float] | None,
+                                        ) -> tuple[EquipmentStatus, ObjectiveFunction|None]:
         """
-        Modifies the status and objective objects and returns them
+        Modifies the status and objective objects and returns them.
         """
         if not energy_predictions:
             return status, objective
-        energy_usage = {}
-        energy_costs = {}
-        energy_costs_obj = {} if objective is not None else None
+        energy_usage: dict[EnergyType, float] = status.energy_usage or {}
+        energy_costs: dict[EnergyKpi, dict[EnergyType, float]] = status.energy_kpis or {}
+        energy_costs_obj: dict[EnergyKpi, dict[EnergyType, float]] = objective.energy_kpi_costs if objective and objective.energy_kpi_costs else {}
+        total_obj: float = 0.
         for order in orders:
             o_times = order_times.get(order)
             for e_type, predictions in energy_predictions.items():
                 pred: EnergyPrediction | None = predictions.get(order)
                 if pred is not None:
                     energy_usage[e_type] = energy_usage.get(e_type, 0.) + pred.predicted_energy
-                    if energy_prices and e_type in energy_prices:
-                        # determine cost factor for the considered time interval!
-                        avg_price = energy_prices[e_type].avg(start=o_times[0], end=o_times[1])[0] if o_times is not None else None
-                        if avg_price is None:
-                            avg_price = default_energy_price.get(e_type)
+                    if energy_properties is None:
+                        continue
+                    e_props: Mapping[EnergyKpi, Timeseries] = {kpi: props[e_type] for kpi, props in energy_properties.items() if e_type in props}
+                    for kpi, kpi_values in e_props.items():
+                        # determine cost factor for the considered time interval
+                        avg_price = kpi_values.avg(start=o_times[0], end=o_times[1])[0] if o_times is not None else None
+                        if avg_price is None and kpi in default_energy_price:
+                            avg_price = default_energy_price[kpi].get(e_type)
                         if avg_price is not None:
                             costs = pred.predicted_energy * avg_price
-                            energy_costs[e_type] = energy_costs.get(e_type, 0.) + costs
-                            if energy_costs_factor and energy_costs_obj is not None:
-                                energy_costs_obj[e_type] = energy_costs_obj.get(e_type, 0) + costs * energy_costs_factor
+                            if kpi not in energy_costs:
+                                energy_costs[kpi] = {}
+                            energy_costs[kpi][e_type] = energy_costs[kpi].get(e_type, 0.) + costs
+                            if energy_costs_factor is not None and kpi in energy_costs_factor and energy_costs_obj is not None:
+                                if kpi not in energy_costs_obj:
+                                    energy_costs_obj[kpi] = {}
+                                obj = costs * energy_costs_factor[kpi]
+                                energy_costs_obj[kpi][e_type] = energy_costs_obj[kpi].get(e_type, 0) + obj
+                                total_obj += obj
         if len(energy_usage) > 0:
             status.energy_usage = energy_usage
         if len(energy_costs) > 0:
-            status.energy_costs = energy_costs
+            status.energy_kpis = energy_costs
         if energy_costs_obj is not None and len(energy_costs_obj) > 0:
-            objective.energy_costs = energy_costs_obj
-            sum_obj = sum(energy_costs_obj.values())
-            objective.total_value += sum_obj
-            objective.additive_costs += sum_obj
+            objective.energy_kpi_costs = energy_costs_obj
+            objective.total_value += total_obj
+            objective.additive_costs += total_obj
         return status, objective
 
     @staticmethod
@@ -337,9 +364,9 @@ class EnergyUtils:
                             new_status: EquipmentStatus, new_objective: ObjectiveFunction,
                             start: datetime, end: datetime,
                             energy_predictions: Mapping[EnergyType, Mapping[str, EnergyPrediction]] | None,
-                            energy_prices: Mapping[EnergyType, Timeseries] | None,
-                            default_energy_price: Mapping[EnergyType, float],
-                            energy_costs_factor: float|None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                            energy_properties: Mapping[EnergyKpi, Mapping[EnergyType, Timeseries]] | None,
+                            default_energy_price: Mapping[EnergyKpi, Mapping[EnergyType, float]],
+                            energy_costs_factor: Mapping[EnergyKpi, float] | None) -> tuple[EquipmentStatus, ObjectiveFunction]:
         """
         Modifies the passed new_status and new_objective objects in place and returns them.
         Note: this does not apply a penalty for unassigned orders, and this behaviour is assumed by the call from
@@ -355,37 +382,37 @@ class EnergyUtils:
         if energy_predictions is None or len(energy_predictions) == 0 or status.energy_usage is None:
             return new_status, new_objective
         new_status.energy_usage = dict(status.energy_usage)
-        new_status.energy_costs = dict(status.energy_costs) if status.energy_costs is not None else None
+        new_status.energy_kpis = {k0: {k1: v1 for k1, v1 in v0.items()} for k0,v0 in status.energy_kpis.items()} if status.energy_kpis is not None else None
         # old_obj = status[1]
         energy_usage = new_status.energy_usage
-        energy_costs = new_status.energy_costs
-        energy_usage_obj = dict(objective.energy_usage) if objective.energy_usage is not None else None
-        energy_costs_obj = dict(objective.energy_costs) if objective.energy_costs is not None else None
-        new_objective.energy_usage = energy_usage_obj
-        new_objective.energy_costs = energy_costs_obj
-        if energy_usage_obj is not None:
-            sum_use_obj = sum(energy_usage_obj.values())
-            new_objective.total_value += sum_use_obj
-            new_objective.additive_costs += sum_use_obj
-        if energy_costs_obj is not None:
-            sum_cost_obj = sum(energy_costs_obj.values())
-            new_objective.total_value += sum_cost_obj
-            new_objective.additive_costs += sum_cost_obj  # TODO only if energy costs are always positive?
+        energy_kpis = new_status.energy_kpis
+        #energy_usage_obj = dict(objective.energy_usage) if objective.energy_usage is not None else None
+        energy_costs_obj = {k0: {k1: v1 for k1, v1 in v0.items()} for k0,v0 in objective.energy_kpi_costs.items()} if objective.energy_kpi_costs is not None else None
+        #new_objective.energy_usage = energy_usage_obj
+        new_objective.energy_kpi_costs = energy_costs_obj
         for e_type, predictions in energy_predictions.items():
             pred: EnergyPrediction | None = predictions.get(new_status.current_order)
             if pred is not None:  # TODO what if it is? Option to use a default?
                 energy_usage[e_type] = energy_usage.get(e_type, 0.) + pred.predicted_energy
-                if energy_prices and e_type in energy_prices and energy_costs:
+                if energy_properties is None or energy_kpis is None:
+                    continue
+                e_props: Mapping[EnergyKpi, Timeseries] = {kpi: props[e_type] for kpi, props in energy_properties.items() if e_type in props}
+                for kpi, kpi_values in e_props.items():
                     # determine cost factor for the considered time interval
-                    avg_price = energy_prices[e_type].avg(start=start, end=end)[0]
+                    avg_price = kpi_values.avg(start=start, end=end)[0]
+                    if avg_price is None and kpi in default_energy_price:
+                        avg_price = default_energy_price[kpi].get(e_type)
                     if avg_price is None:
-                        avg_price = default_energy_price.get(e_type)
-                    if avg_price is not None:
-                        e_costs = avg_price * pred.predicted_energy / 1e3
-                        energy_costs[e_type] = energy_costs.get(e_type, 0.) + e_costs
-                        if energy_costs_obj:
-                            obj = e_costs * energy_costs_factor
-                            energy_costs_obj[e_type] = energy_costs_obj.get(e_type, 0.) + obj
-                            new_objective.total_value += obj
-                            new_objective.additive_costs += obj
+                        continue
+                    e_costs = avg_price * pred.predicted_energy
+                    if kpi not in energy_kpis:
+                        energy_kpis[kpi] = {}
+                    energy_kpis[kpi][e_type] = energy_kpis[kpi].get(e_type, 0.) + e_costs
+                    if energy_costs_obj is not None and energy_costs_factor is not None and kpi in energy_costs_factor:
+                        obj = e_costs * energy_costs_factor[kpi]
+                        if kpi not in energy_costs_obj:
+                            energy_costs_obj[kpi] = {}
+                        energy_costs_obj[kpi][e_type] = energy_costs_obj[kpi].get(e_type, 0.) + obj
+                        new_objective.total_value += obj
+                        new_objective.additive_costs += obj   # FIXME additive?
         return new_status, new_objective

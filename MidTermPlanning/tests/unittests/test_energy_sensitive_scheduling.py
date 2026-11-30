@@ -11,7 +11,7 @@ from dynreact.base.impl.SimpleCostProvider import SimpleCostProvider
 from dynreact.base.impl.SimpleEnergyService import EnergyCostConfig, SimpleEnergyCostService
 from dynreact.base.model import Equipment, Site, Process, Snapshot, ProductionTargets, OrderAssignment, \
     EquipmentProduction, EquipmentStatus, ProductionPlanning, Order, Model, EnergyType, PlannedWorkingShift, \
-    ObjectiveFunction
+    ObjectiveFunction, EnergyKpi
 from dynreact.lotcreation.LotsOptimizerImpl import TabuAlgorithm
 from dynreact.lotcreation.TabuParams import TabuParams
 
@@ -51,13 +51,14 @@ class EnergySchedulingTest(unittest.TestCase):
         #
         energy_prediction: Mapping[EnergyType, EnergyService] = {"electric": TestEnergyProvider(test_site, sp,
                                 energies={plants[0].id: {orders[0].id: 2, orders[1].id: 1}})}
-        # the energy price for the first four hours of the day is twice as high as for the rest
-        cc = EnergyCostConfig(energy_type="electric", cost_steps=((time(), 3.), (time(hour=4), 1.)))
-        energy_prices: Mapping[EnergyType, EnergyKpiService] = {"electric": SimpleEnergyCostService("energyprices+simple:", config=cc)}
+        # the energy price for the first four hours of the day is three times as high as for the rest
+        cc = EnergyCostConfig(energy_type="electric", cost_steps=((time(), 3), (time(hour=4), 1)))
+        energy_prices: Mapping[EnergyKpi, Mapping[EnergyType, EnergyKpiService]] = \
+            {"energy_price": {"electric": SimpleEnergyCostService("energyprices+simple:", config=cc)}}
         # expected energy prices if o1 -> o2: 6 for order 1, 1 for order 2 => sum 7
         # expected energy prices if o2 -> o1: 3 for order 2, 2 for order 1 => sum 5
         optimization: LotsOptimizer = algo.create_instance(process, snapshot, costs, targets=targets, initial_solution=initial_solution,
-                                            shifts=shifts, energy_prices=energy_prices, energy_services=energy_prediction)
+                                                           shifts=shifts, energy_kpi_services=energy_prices, energy_services=energy_prediction)
 
         def check_expected_lots(solution: ProductionPlanning, objective: ObjectiveFunction):
             all_lots = solution.get_lots()
@@ -92,8 +93,9 @@ class EnergySchedulingTest(unittest.TestCase):
         snapshot = Snapshot(timestamp=snap_date, orders=orders, material=tuple(), inline_material={}, lots={})
         transition_costs = {f"o{o1}": {f"o{o2}": 0 if o1 == o2 else 1 for o2 in order_ids0} for o1 in order_ids0}
         # cheaper to keep the initial configuration, assignment cost for a total swap: 4*2 = 8
-        assignment_costs = {f"o{o}": {plants[0 if o < 2 else 1]: 2} for o in order_ids0}
-        costs = SimpleCostProvider("simple:costs", test_site, transition_costs, assignment_costs=assignment_costs)
+        assignment_costs = {f"o{o}": {plants[0 if o > 2 else 1]: 2} for o in order_ids0}
+        costs = SimpleCostProvider("simple:costs", test_site, transition_costs,
+                                   assignment_costs=assignment_costs, missing_weight_costs=10.)
         planning_period = (snapshot.timestamp, snapshot.timestamp + timedelta(days=1))
         target_weight = sum(o.actual_weight for o in orders)/2   # half of the production per equipment
         targets: ProductionTargets = ProductionTargets(process=process, target_weight={p: EquipmentProduction(equipment=p, total_weight=target_weight) for p in plants}, period=planning_period)
@@ -115,28 +117,30 @@ class EnergySchedulingTest(unittest.TestCase):
         energy_prediction: Mapping[EnergyType, EnergyService] = {"electric": TestEnergyProvider(test_site, sp,
                             energies={plants[0]: {orders[0].id: 5, orders[1].id: 5, orders[2].id: 4, orders[3].id: 4, },
                                       plants[1]: {orders[0].id: 4, orders[1].id: 4, orders[2].id: 5, orders[3].id: 5 }})}
-        # the energy price is constant
+        # the energy price is constant 3
         cc = EnergyCostConfig(energy_type="electric", cost_steps=((time(), 3.), ))
-        energy_prices: Mapping[EnergyType, EnergyKpiService] = {"electric": SimpleEnergyCostService("energyprices+simple:", config=cc)}
+        energy_prices: Mapping[EnergyKpi, Mapping[EnergyType, EnergyKpiService]] = \
+            {"energy_price": {"electric": SimpleEnergyCostService("energyprices+simple:", config=cc)}}
         # expected energy costs for the initial configuration: 4 * 15 = 60
         # expected energy costs for the optimal configuration: 4 * 12 = 48
         # => hence the swapped config is preferred, despite the additional assignment costs of 8
         optimization: LotsOptimizer = algo.create_instance(process, snapshot, costs, targets=targets, initial_solution=initial_solution,
-                                            shifts=shifts, energy_prices=energy_prices, energy_services=energy_prediction)
+                                                           shifts=shifts, energy_kpi_services=energy_prices, energy_services=energy_prediction)
 
         def check_expected_lots(solution: ProductionPlanning, objective: ObjectiveFunction):
             all_lots = solution.get_lots()
+            # print("   orders", {eq: [o for lot in eq_lots for o in lot.orders] for eq, eq_lots in all_lots.items()}, " objective", objective)
             assert len(all_lots) == len(plants), f"Unexpected number of plants scheduled: {len(all_lots)}, wanted: {len(plants)}"
             scheduled_orders = [o for lots in all_lots.values() for lot in lots for o in lot.orders]
             assert len(scheduled_orders) == len(orders), f"Not all orders scheduled: {len(scheduled_orders)}, wanted {len(orders)}"
             first_plant_lots = all_lots[plants[0]]
             first_plant_orders = [o for lot in first_plant_lots for o in lot.orders]
             first_plant_order_ids = [int(o[1:]) for o in first_plant_orders]
-            assert all(o > 1 for o in first_plant_order_ids), f"Unexpected configuration at plant 0; scheduled orders {first_plant_order_ids}, wanted: (2,3)"
+            assert all(o > 2 for o in first_plant_order_ids), f"Unexpected configuration at plant 0; scheduled orders {first_plant_order_ids}, wanted: (3, 4)"
 
         listener = InterruptionTestListener(check_expected_lots)
         optimization.add_listener(listener)
-        optimization_state: LotsOptimizationState = optimization.run(max_iterations=5)
+        optimization_state: LotsOptimizationState = optimization.run(max_iterations=50)
         listener.check()
 
 
@@ -152,8 +156,20 @@ class TestMaterial(Model):
 
 
 def _init_algo(site: Site, n_parallel: int|None = None, t_allowed: float|None=None, energy_factor: float|None=None,
-               default_energy_price: Mapping[Literal["electric", "heat"], float]|None=None) -> LotsOptimizationAlgo:
+               default_energy_price: Mapping[EnergyType, float]|None=None) -> LotsOptimizationAlgo:
+    """
+    Parameters
+        site:
+        n_parallel:
+        t_allowed:
+        energy_factor: factor for conversion of actual energy costs to virtual energy costs
+        default_energy_price:
+    """
     algo: TabuAlgorithm = TabuAlgorithm("default:tabu-search", site)
+    if default_energy_price is not None and all(isinstance(v, float|int) for v in default_energy_price.values()):
+        default_energy_price = {"energy_price": default_energy_price} if default_energy_price is not None else None
+    if energy_factor is not None and not isinstance(energy_factor, Mapping):
+        energy_factor = {"energy_price": energy_factor}
     algo.set_params(TabuParams(tsp_solver_final_tsp=False, max_tsps_per_worker=-1, rand_seed=42,
                                strict=True, NParallel=n_parallel, TAllowed=t_allowed,
                                energy_costs_penalty=energy_factor, energy_costs_default=default_energy_price))

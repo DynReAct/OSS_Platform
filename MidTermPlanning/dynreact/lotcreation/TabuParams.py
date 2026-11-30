@@ -4,6 +4,8 @@ from typing import Literal, Mapping
 
 import dotenv
 
+from dynreact.base.model import EnergyType, EnergyKpi
+
 
 class TabuParams:
     """
@@ -24,9 +26,13 @@ class TabuParams:
     "Maximum transition cost within lot; cf. new lot costs in cost provider (default: 3, for SimpleCostProvider)"
     CostNaN: float = 50.0
     "default if cost can not be calculated"
-    energy_costs_penalty: float|None = None
-    "If unset, energy-sensitive scheduling is not applied. Factor for conversion of actual costs into virtual costs."
-    energy_costs_default: Mapping[Literal["electric", "heat"], float] = {}
+    energy_costs_penalty: Mapping[EnergyKpi, float] = {}
+    """
+    Needs to be set for energy-sensitive scheduling. Example keys: \"energy_price\", \"specific_co2\", etc.
+    If unset, energy-sensitive scheduling is not applied. Factor for conversion of actual costs (for energy_price)
+    or co2 content into virtual costs.
+    """
+    energy_costs_default: Mapping[EnergyKpi, Mapping[EnergyType, float]] = {}
     """
     Actual energy costs per MWh, not virtual ones. 
     Note: this cost factor is applied to orders that are not scheduled, or whose processing time cannot be 
@@ -97,8 +103,8 @@ class TabuParams:
                  NParallel: int|None = None,
                  TAllowed: float|None = None,
                  CostNaN: float|None = None,
-                 energy_costs_penalty: float|None = None,
-                 energy_costs_default: Mapping[Literal["electric", "heat"], float]|None=None,
+                 energy_costs_penalty: Mapping[EnergyKpi, float]|None = None,
+                 energy_costs_default: Mapping[EnergyKpi, Mapping[EnergyType, float]]|None=None,
                  init_order_on_start: bool|None=None,
                  tsp_solver_global_costs: Literal["ortools", "globalbb", "default"]|None = None,
                  tsp_solver_global_bound_factor: float | None = None,
@@ -141,18 +147,13 @@ class TabuParams:
         if energy_costs_penalty is None:
             ec0 = os.getenv("ENERGY_COSTS_PENALTY")
             if ec0:
-                energy_costs_penalty = float(ec0)
+                energy_costs_penalty = {key.strip(): float(val) for key, val in (e.split("=") for e in (e.strip() for e in ec0.split(";")) if e != "")}
         self.energy_costs_penalty = energy_costs_penalty
         if energy_costs_default is None:
             ec_def = os.getenv("ENERGY_COSTS_DEFAULT")
             if ec_def is not None:
-                entries = [entry for entry in (entry.strip() for entry in ec_def.split(";")) if entry != ""]
-                if len(entries) > 0:
-                    energy_costs_default = {key: float(val) for key, val in (entry.split("=") for entry in entries)}
-                    invalids = [key for key in energy_costs_default.keys() if key not in ("electric", "heat")]
-                    if len(invalids) > 0:
-                        raise ValueError(f"Invalid key(s) for energy costs: {invalids}")
-                    self.energy_costs_default = energy_costs_default
+                energy_costs_default = TabuParams._parse_energy_costs_default(ec_def)
+        self.energy_costs_default = energy_costs_default
         if init_order_on_start is None:
             init_order_on_start0 = os.getenv("INIT_ORDER_ON_START")
             if init_order_on_start0 is not None:
@@ -199,3 +200,17 @@ class TabuParams:
             if rand_seed0 is not None and rand_seed0 != "":
                 rand_seed = int(rand_seed0)
         self.rand_seed = rand_seed
+
+    @staticmethod
+    def _parse_energy_costs_default(cost_str: str) -> Mapping[EnergyKpi, Mapping[EnergyType, float]]:
+        entries = [entry for entry in (entry.strip() for entry in cost_str.split(";")) if entry != ""]
+        if any(len(e) - len(e.replace("=", "")) != 2 for e in entries):
+            raise ValueError(f"Invalid default energy costs {cost_str}, expecting the format \"energy_price=electric=0.23;energy_price=natural_gas=0.12\"")
+        result = {}
+        entries2 = (entry.split("=") for entry in entries)
+        for kpi, energy_type, value in entries2:
+            val = float(value)
+            if kpi not in result:
+                result[kpi] = {}
+            result[kpi][energy_type] = val
+        return result

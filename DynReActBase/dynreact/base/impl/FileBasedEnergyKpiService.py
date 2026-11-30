@@ -6,13 +6,14 @@ import pandas as pd
 
 from dynreact.base.EnergyService import ServiceResultsFailed, EnergyKpiServiceMetadata, EnergyKpiService
 from dynreact.base.NotApplicableException import NotApplicableException
+from dynreact.base.model import EnergyKpi, EnergyType
 from dynreact.base.model_timeseries import Timeseries, csv_memory_timeseries
 
 
 class CsvFileConfig:
 
-    energy_type: str = "electric"
-    property: str
+    energy_type: EnergyType = "electric"
+    property: EnergyKpi
     "Examples: \"energy_price\", \"co2\", \"renewables_share\""
     unit: str = ""
     "Examples: €/MWh"
@@ -26,8 +27,8 @@ class CsvFileConfig:
     _cnt: int = 0
 
     def __init__(self,
-                 energy_type: str|None = None,
-                 property: str|None = None,
+                 energy_type: EnergyType|None = None,
+                 property: EnergyKpi|None = None,
                  unit: str|None =None,
                  id: str|None =None,
                  label: str|None =None,

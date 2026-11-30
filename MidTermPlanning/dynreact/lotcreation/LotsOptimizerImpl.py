@@ -1052,7 +1052,8 @@ class CTabuWorker:
                 best_swap = swap
                 best_solution = swap_planning
                 best_timed_out = True
-        best_solution.lots = None  # XXX ensure lot times and weights will be set later
+        if best_solution is not None:
+            best_solution.lots = None  # XXX ensure lot times and weights will be set later
         if best_objective is None:
             best_objective = ObjectiveFunction(total_value=objective_value)
         elif best_timed_out and self.tabu_search._params.tsp_solver_final_tsp:
@@ -1087,7 +1088,7 @@ class CTabuWorker:
                     best_solution = new_sol
                     best_objective = total_objectives
         set_later = False
-        if best_solution.lots is None:
+        if best_solution is not None and best_solution.lots is None:
             set_later = True
             best_solution.lots = ModelUtils.lots_for_assignments(plants, snapshot, best_solution.order_assignments,
                                                                  targets.period[0], previous_orders=previous_orders)

@@ -1010,6 +1010,8 @@ def energy_kpi_services():
     parser.parse_args()
     config = DynReActSrvConfig()
     plugins = Plugins(config)
+    print("Energy KPI services:")
+    print("------------------------")
     for service_id, service in plugins.get_energy_kpi_services().items():
         kpi = service.kpi
         energy_type = service.energy_type
@@ -1018,7 +1020,7 @@ def energy_kpi_services():
             meta = service.service()
         except:
             pass
-        print(f"  Energy KPI service; KPI={kpi}, energy type={energy_type}, status={service.status()}, meta={meta}")
+        print(f"  * Service {service_id}, KPI={kpi}, energy type={energy_type}, status={service.status()}, meta={meta}")
 
 
 def energy_kpis():

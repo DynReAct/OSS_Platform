@@ -6,6 +6,7 @@ import pandas as pd
 
 from dynreact.base.EnergyService import ServiceResultsFailed, EnergyKpiServiceMetadata, EnergyKpiService
 from dynreact.base.NotApplicableException import NotApplicableException
+from dynreact.base.impl.DatetimeUtils import DatetimeUtils
 from dynreact.base.model import EnergyKpi, EnergyType
 from dynreact.base.model_timeseries import Timeseries, csv_memory_timeseries
 
@@ -24,6 +25,9 @@ class CsvFileConfig:
     separator: str = ","
     index_col: int|str = 0
     skiprows: int|Sequence[int]|None=None
+    virtual_start: datetime|None = None
+    factor: float|None = None
+    summand: float|None = None
     _cnt: int = 0
 
     def __init__(self,
@@ -36,7 +40,11 @@ class CsvFileConfig:
                  col_idx: int|None = None,
                  separator: str|None = None,
                  index_col: int|str|None = None,
-                 skiprows: int|Sequence[int]|None=None):
+                 skiprows: int|Sequence[int]|None=None,
+                 virtual_start: datetime|None = None,
+                 factor: float | None = None,
+                 summand: float | None = None
+                ):
         cnt = CsvFileConfig._cnt
         if energy_type is None:
             energy_type = os.getenv(f"FILE_ENERGY_PS{cnt}_TYPE", CsvFileConfig.energy_type)
@@ -82,6 +90,19 @@ class CsvFileConfig:
             if rows0:
                 skiprows = [int(r) for r in (r.strip() for r in rows0.split(",")) if r != ""]
         self.skiprows = skiprows
+        if virtual_start is None:
+            virtual_start = DatetimeUtils.parse_date(os.getenv(f"FILE_ENERGY_PS{cnt}_VIRTUAL_START"))
+        self.virtual_start = virtual_start
+        if factor is None:
+            factor0 = os.getenv(f"FILE_ENERGY_PS{cnt}_FACTOR")
+            if factor0:
+                factor = float(factor0)
+        self.factor = factor
+        if summand is None:
+            summand0 = os.getenv(f"FILE_ENERGY_PS{cnt}_SUMMAND")
+            if summand0:
+                summand = float(summand0)
+        self.summand = summand
         CsvFileConfig._cnt += 1
 
 
@@ -116,5 +137,6 @@ class FileBasedEnergyKpiService(EnergyKpiService):
         if not self._data:
             if not os.path.isfile(self._file):
                 raise ValueError(f"Not a file: {self._file}")
-            self._data = csv_memory_timeseries(self._file, col_idx=self._cfg.col_idx, separator=self._cfg.separator, index_col=self._cfg.index_col, skiprows=self._cfg.skiprows)
+            self._data = csv_memory_timeseries(self._file, col_idx=self._cfg.col_idx, separator=self._cfg.separator, index_col=self._cfg.index_col,
+                                               skiprows=self._cfg.skiprows, virtual_start=self._cfg.virtual_start, factor=self._cfg.factor, summand=self._cfg.summand)
         return self._data

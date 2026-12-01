@@ -198,30 +198,41 @@ class PandasTimeseries(Timeseries):
 
     import pandas as pd
 
-    def __init__(self, df: pd.DataFrame, col_idx: int|str=1):
+    def __init__(self, df: pd.DataFrame, col_idx: int|str=1, time_offset: timedelta|None=None, factor: float|None=None, summand:float|None=None):
         """Assuming that the index column is of datetime type"""
         self._df = df
         self._index = df.index
         self._data_col = col_idx if isinstance(col_idx, int) else list(df.columns).index(col_idx)
+        self._time_offset: timedelta|None = time_offset
+        self._factor = factor
+        self._summand= summand
 
     def values(self, start: datetime|None=None, end: datetime|None=None, direction: Literal["asc", "desc"]="asc") -> Iterator[DataPoint[DATA_TYPE]]:
         df = self._df
         asc = direction != "desc"
+        if self._time_offset:
+            if start:
+                start = start - self._time_offset
+            if end:
+                end = end - self._time_offset
         if asc and start is not None:
             df = df[self._index >= start]
         elif not asc and end is not None:
             df = df[self._index < end]
         if direction == "desc":
             df = df[::-1]
-        return PandasIterator(iter(df.itertuples(index=True)), self._data_col, desc=not asc)
+        return PandasIterator(iter(df.itertuples(index=True)), self._data_col, desc=not asc, time_offset=self._time_offset, factor=self._factor, summand=self._summand)
 
 
 class PandasIterator(Iterator[DataPoint]):
 
-    def __init__(self, it: Iterator[DataPoint], data_col: int, desc: bool=False):
+    def __init__(self, it: Iterator[DataPoint], data_col: int, desc: bool=False, time_offset: timedelta|None=None, factor: float|None=None, summand:float|None=None):
         self._it = it
         self._data_col = data_col
         self._desc = desc
+        self._time_offset = time_offset
+        self._factor = factor
+        self._summand=summand
         self._last_row = None
         self._prev_t = None
         self._previous_delta: timedelta|None = None
@@ -249,17 +260,27 @@ class PandasIterator(Iterator[DataPoint]):
         if self._desc:
             ts1 = ts0 + (ts0 - ts1) if self._prev_t is None else self._prev_t
             self._prev_t = ts0
+        if self._time_offset:
+            ts0, ts1 = (ts0 + self._time_offset, ts1 + self._time_offset)
         self._previous_delta = ts1 - ts0
         value = last_row[self._data_col]
+        if self._factor is not None:
+            value = value * self._factor
+        if self._summand is not None:
+            value = value + self._summand
         self._last_row = next_row
         return DataPoint(validity=(ts0, ts1), value=value)
 
 
 # Read a CSV file into memory, as a pandas dataframe
 # A more efficient version iterating the rows on demand could be created, as well
-def csv_memory_timeseries(file: str, col_idx: int|str = 1, separator: str=",", index_col: str|None=None, skiprows: int|Sequence[int]|None=None) -> PandasTimeseries:
+def csv_memory_timeseries(file: str, col_idx: int|str = 1, separator: str=",", index_col: str|None=None, skiprows: int|Sequence[int]|None=None,
+                          virtual_start: datetime|None=None, factor: float|None=None, summand:float|None=None) -> PandasTimeseries:
     df = pd.read_csv(file, sep=separator, index_col=index_col, skiprows=skiprows)
     if not isinstance(df.index, pd.DatetimeIndex):
         df.index = pd.to_datetime(df.index)
-    return PandasTimeseries(df, col_idx=col_idx)
+    time_offset = None
+    if virtual_start and len(df.index) > 0:
+        time_offset = virtual_start - df.index[0]
+    return PandasTimeseries(df, col_idx=col_idx, time_offset=time_offset, factor=factor, summand=summand)
 

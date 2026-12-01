@@ -17,7 +17,7 @@ from dynreact.base.model import Snapshot, Equipment, Site, Material, Order, Equi
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.params import Path, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import AliasChoices
+from pydantic import AliasChoices, ValidationError
 
 from dynreact.app import config, state
 from dynreact.auth.authentication import fastapi_authentication
@@ -25,6 +25,7 @@ from dynreact.base.monitoring import Histogram, PrimitiveMetric, ServiceMetrics
 from dynreact.service.model import EquipmentTransition, EquipmentTransitionStateful, LotsOptimizationInput, \
     LotsOptimizationResults, TransitionInfo, MaterialTransfer, LongTermPlanningResults, SnapshotExtended, LotExtended
 from dynreact.service.optim_listener import LotsOptimizationListener
+from dynreact.service import ras_stateful
 
 
 @asynccontextmanager
@@ -536,9 +537,24 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
         if (current_order is not None and current_coil is None) or next_coil is None:
             raise HTTPException(status_code=404, detail=f"Current/Next coil {transition.current_material}/{transition.next_material} not found")
 
+    provider = _get_cost_provider()
+    if ras_stateful.uses_ras_dgl(provider, plant):
+        if status.targets.equipment != plant.id or status.snapshot_id != snapshot.timestamp:
+            raise HTTPException(status_code=400, detail="Equipment status does not match the requested equipment or snapshot")
+        try:
+            status = ras_stateful.restore_planning(status)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail="Invalid DGL planning state") from exc
+        if current_order is None:
+            new_status, objective = ras_stateful.start_line(provider, plant, status, snapshot, next_order, next_coil)
+            return TransitionInfo(status=new_status, costs=objective)
+        if current_order.id == next_order.id:
+            new_status, objective = ras_stateful.continue_order(provider, status, current_coil, next_coil)
+            return TransitionInfo(status=new_status, costs=objective)
+
     if current_order is None:
         # A zero setup cost still consumes material and establishes the simulated state.
-        new_status, objective = _get_cost_provider().update_transition_costs(
+        new_status, objective = provider.update_transition_costs(
             plant, None, next_order, status, snapshot, new_lot=True,
             current_material=None, next_material=next_coil,
         )
@@ -547,7 +563,7 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
     initial_solution = ProductionPlanning(process=plant.process, equipment_status={plant.id: status}, order_assignments={})
     targets = ProductionTargets(process=plant.process, target_weight={plant.id: status.targets},
                                 period=status.planning_period)
-    optimizer: LotsOptimizer = state.get_lots_optimization().create_instance(plant.process, snapshot, _get_cost_provider(),
+    optimizer: LotsOptimizer = state.get_lots_optimization().create_instance(plant.process, snapshot, provider,
                                                                     initial_solution=initial_solution, targets=targets)
     new_status, new_objective = optimizer.update_transition_costs(plant, current_order, next_order, status,
                                                                   snapshot, current_material=current_coil, next_material=next_coil)

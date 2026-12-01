@@ -217,6 +217,18 @@ The existing HTTP-error fallback in the agent still returns zero with unchanged
 state; HTTP errors must therefore be checked separately from valid zero-cost
 first assignments.
 
+### RAS DGL stateful transitions
+
+Initialize coil sequencing with
+`GET /costs/status/{equipment_id}/{snapshot_timestamp}?unit=material`.
+Send its response as `equipment_status` in the first
+`POST /costs/transitions-stateful`, with the candidate's `next_order` and
+`next_material`. Use the POST response's `status` for the next request.
+The service restores the RAS DGL planning model and its defaults before cost
+evaluation. On an empty line, send a null current order and material. The
+first successful POST creates the first lot, records the coil weight, and makes
+the candidate the current order with zero setup cost.
+
 ### Zero-valued fields in stateful responses
 
 `/costs/transitions-stateful` serializes default-valued state fields, including

@@ -223,6 +223,7 @@ class PandasIterator(Iterator[DataPoint]):
         self._data_col = data_col
         self._desc = desc
         self._last_row = None
+        self._prev_t = None
         self._previous_delta: timedelta|None = None
         try:
             self._last_row = next(it)
@@ -241,10 +242,13 @@ class PandasIterator(Iterator[DataPoint]):
             next_row = next(self._it)
         except StopIteration:
             pass
-        ts0 = last_row[0]
-        ts1 = next_row[0] if next_row is not None else ts0 + self._previous_delta if self._previous_delta is not None else ts0 + timedelta(days=365)  # ?
+        ts0 = last_row[0].to_pydatetime()
+        ts1 = next_row[0].to_pydatetime() if next_row is not None else \
+                ts0 + self._previous_delta if self._previous_delta is not None else \
+                ts0 + timedelta(days=365)  # ?
         if self._desc:
-            ts0, ts1 = (ts1, ts0)
+            ts1 = ts0 + (ts0 - ts1) if self._prev_t is None else self._prev_t
+            self._prev_t = ts0
         self._previous_delta = ts1 - ts0
         value = last_row[self._data_col]
         self._last_row = next_row

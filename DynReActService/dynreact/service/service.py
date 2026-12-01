@@ -8,9 +8,8 @@ from typing import Iterator, Literal, Annotated, Sequence
 
 from starlette.responses import PlainTextResponse
 
-from dynreact.base.LotsOptimizer import LotsOptimizer, LotsOptimizationAlgo, OptimizationStatistics
+from dynreact.base.LotsOptimizer import LotsOptimizer
 from dynreact.base.impl.DatetimeUtils import DatetimeUtils
-from dynreact.base.impl.MaterialAggregation import MaterialAggregation
 from dynreact.base.model import Snapshot, Equipment, Site, Material, Order, EquipmentStatus, EquipmentDowntime, \
     MaterialOrderData, ProductionPlanning, ProductionTargets, EquipmentProduction, AggregatedStorageContent, \
     AggregatedMaterial, PlannedWorkingShift, Lot, LotTimes, TransportTimes

@@ -988,10 +988,6 @@ def read_history():
                     line += "              |"
             print(line)
 
-class _EnergyType(str, Enum):  # Literal["electric", "heat"] does not work with argparse
-    electric = "electric"
-    heat = "heat"
-
 
 def energy_services():
     parser = argparse.ArgumentParser(description="Show available energy service providers")
@@ -1028,9 +1024,11 @@ def energy_kpi_services():
 def energy_kpis():
     parser = argparse.ArgumentParser(description="Show available energy cost service providers")
     parser.add_argument("-k", "--kpi", help="KPI, such as \"energy_price\", \"co2\", or \"renewables_share\".", default="energy_price")
-    parser.add_argument("-t", "--type", help="Energy type: electric vs heat. Default: 'electric'", type=_EnergyType, default="electric", choices=[tp.value for tp in _EnergyType])
+    parser.add_argument("-t", "--type", help="Energy type: electric vs heat. Default: 'electric'", type=EnergyType, default="electric")
     parser.add_argument("-st", "--start-time", help="Prediction start time. Default: now", type=str, default="now")
     parser.add_argument("-et", "--end-time", help="Prediction start time. Default: now + 1d", type=str, default="now+1d")
+    parser.add_argument("-d", "--desc", help="Descending", action="store_true")
+    parser.add_argument("-l", "--limit", help="Limit", type=int, default=100)
     args = parser.parse_args()
     config = DynReActSrvConfig()
     plugins = Plugins(config)
@@ -1043,17 +1041,23 @@ def energy_kpis():
     start = DatetimeUtils.parse_datetime_str(args.start_time).astimezone()
     end = DatetimeUtils.parse_datetime_str(args.end_time).astimezone()
     results = service.data(start, end)
+    desc = args.desc
     if isinstance(results, ServiceResultsFailed):
         print(f"  Failed to determine energy price prediction ({energy_type}): {results}")
         return
-    print(f"Energy prices ({energy_type}):")
+    print(f"{energy_kpi} ({energy_type}):")
     cost_unit = service.unit
-    print( "|------------------|------------------|---------------|")
-    print(f"|    Start time    |      End time    | Price ({cost_unit}/MWh) |")
-    print( "|------------------|------------------|---------------|")
+    print( "|------------------|------------------|----------------------|")
+    print(f"|    Start time    |      End time    | {energy_kpi:12s} ({cost_unit:5s}) |")
+    print( "|------------------|------------------|----------------------|")
     _format = "%Y-%m-%dT%H:%M"
-    for entry in results.values(start, end):
-        print(f"| {entry.validity[0].astimezone().strftime(_format)} | {entry.validity[1].astimezone().strftime(_format)} |      {entry.costs_per_mwh:.2f}     |")
+    cnt = 0
+    limit = args.limit
+    for entry in results.values(start, end, direction="desc" if desc else "asc"):
+        print(f"| {entry.validity[0].astimezone().strftime(_format)} | {entry.validity[1].astimezone().strftime(_format)} |      {entry.value:.2f}     |")
+        cnt += 1
+        if 0 < limit <= cnt:
+            break
 
 
 def predict_energy():
@@ -1061,7 +1065,7 @@ def predict_energy():
     parser.add_argument("equipment", help="Equipment id or name", type=str)
     parser.add_argument("-s", "--snapshot", help="Snapshot. Uses the latest available one, if not specified", type=str, default=None)
     #parser.add_argument("-o", "--order", help="Energy type: electric vs heat", type=Literal["electric", "heat"], default="electric")
-    parser.add_argument("-t", "--type", help="Energy type: electric vs heat. Default: 'electric'", type=_EnergyType, default="electric", choices=[tp.value for tp in _EnergyType])
+    parser.add_argument("-t", "--type", help="Energy type: electric vs heat. Default: 'electric'", type=EnergyType, default="electric")
     parser.add_argument("-st", "--start-time", help="Prediction start time", type=str, default=None)
     parser.add_argument("-et", "--end-time", help="Prediction start time", type=str, default=None)
     parser.add_argument("-lt", "--lots", help="Lots to include. Separate multiple by a comma \",\"", type=str, default=None)

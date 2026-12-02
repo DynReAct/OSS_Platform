@@ -13,7 +13,7 @@ from dynreact.base.impl.DatetimeUtils import DatetimeUtils
 from dynreact.base.impl.MaterialAggregation import MaterialAggregation
 from dynreact.base.model import Snapshot, Equipment, Site, Material, Order, EquipmentStatus, EquipmentDowntime, \
     MaterialOrderData, ProductionPlanning, ProductionTargets, EquipmentProduction, AggregatedStorageContent, \
-    AggregatedMaterial, PlannedWorkingShift, Lot, LotTimes, TransportTimes
+    AggregatedMaterial, PlannedWorkingShift, Lot, LotTimes, TransportTimes, PlanningData
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.params import Path, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -516,8 +516,8 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
     if transition.equipment_status.current_order == "":
         transition.equipment_status.current_order = None
     if transition.current_order != transition.equipment_status.current_order:
-        raise HTTPException(status_code=400, detail="Current transition id does not match plant status current id: "
-                                                    + str(transition.current_order) + " - " + str(transition.equipment_status.current_order))
+        raise HTTPException(status_code=400, detail="Current transition id does not match plant status current id: " +
+                                                f"{transition.current_order} - {transition.equipment_status.current_order}")
     snapshot, plant = _get_snapshot_plant(transition.snapshot_id, transition.equipment)
     current_coil: Material | None = None
     next_coil: Material | None = None
@@ -530,6 +530,13 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
         raise HTTPException(status_code=404, detail=f"Current order {transition.current_order} not found")
 
     status = transition.equipment_status
+    pl: PlanningData = status.planning
+    costs = _get_cost_provider()
+    if pl is not None:
+        tp = costs.planning_state_type(plant.id)
+        if tp is not None and tp != PlanningData:
+            status.planning = tp(**pl.model_dump())
+
     if transition.next_material is not None:
         current_coil = snapshot.get_material(transition.current_material) if transition.current_material is not None else None
         next_coil = snapshot.get_material(transition.next_material)
@@ -538,7 +545,7 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
 
     if current_order is None:
         # A zero setup cost still consumes material and establishes the simulated state.
-        new_status, objective = _get_cost_provider().update_transition_costs(
+        new_status, objective = costs.update_transition_costs(
             plant, None, next_order, status, snapshot, new_lot=True,
             current_material=None, next_material=next_coil,
         )

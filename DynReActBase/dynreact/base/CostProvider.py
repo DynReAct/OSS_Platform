@@ -9,7 +9,8 @@ from typing import Mapping
 
 from dynreact.base.impl.ModelUtils import ModelUtils
 from dynreact.base.model import Equipment, Order, Material, Snapshot, EquipmentStatus, Site, ProductionPlanning, \
-    OrderAssignment, ProductionTargets, EquipmentProduction, ObjectiveFunction, SUM_MATERIAL, MaterialCategory, Lot
+    OrderAssignment, ProductionTargets, EquipmentProduction, ObjectiveFunction, SUM_MATERIAL, MaterialCategory, Lot, \
+    PlanningData
 
 
 class CostProvider:
@@ -294,6 +295,9 @@ class CostProvider:
         :return:
         """
         return None
+
+    def planning_state_type(self, equipment: int) -> type:
+        return PlanningData
 
     def equipment_status(self, snapshot: Snapshot, plant: Equipment, planning_period: tuple[datetime, datetime], target_weight: float,
                          material_based: bool = False,

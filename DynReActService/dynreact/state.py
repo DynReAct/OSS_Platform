@@ -22,7 +22,7 @@ from dynreact.base.TemporaryRestrictionsProvider import TemporaryRestrictionsPro
 from dynreact.base.impl.AggregationPersistence import AggregationPersistence
 from dynreact.base.impl.AggregationProviderImpl import AggregationProviderImpl
 from dynreact.base.impl.MemoryResultsPersistence import MemoryResultsPersistence
-from dynreact.base.model import Snapshot, Site, ProductionPlanning, ProductionTargets, Material, Lot
+from dynreact.base.model import Snapshot, Site, ProductionPlanning, ProductionTargets, Material, Lot, EnergyType
 from dynreact.base.monitoring import LotsBatchJobStatistics, ServiceMetrics, ServiceHealth
 from dynreact.lots_optimization import LotCreator
 from dynreact.AggregateResultsPersistence import AggregateResultsPersistence
@@ -269,10 +269,10 @@ class DynReActSrvState:
             new_snap = updates.update_snapshot(snapshot, lot)
         return new_lot_id
 
-    def energy_prediction_types(self) -> Sequence[Literal["electric", "heat"]]:
+    def energy_prediction_types(self) -> Sequence[EnergyType]:
         return self._plugins.energy_prediction_types()
 
-    def get_energy_service(self, energy_type: Literal["electric", "heat"]):
+    def get_energy_service(self, energy_type: EnergyType):
         return self._plugins.get_energy_service(energy_type)
 
     def get_snapshot_solution(self, process: str, snapshot: datetime|None=None,
@@ -338,12 +338,12 @@ class DynReActSrvState:
     def get_energy_kpi_services(self, energy_type: str | None = None, property: str | None = None) -> Mapping[str, EnergyKpiService]:
         return self._plugins.get_energy_kpi_services(energy_type=energy_type, property=property)
 
-    # TODO migrate to get_energy_kpi_services
     def get_energy_cost_service(self, energy_type: Literal["electric", "heat"]):
+        """Deprecated"""
         return self._plugins.get_energy_cost_service(energy_type)
 
-    # TODO migrate to energy kpi services
     def energy_cost_types(self) -> Sequence[Literal["electric", "heat"]]:
+        """Deprecated"""
         return self._plugins.energy_cost_types()
 
     def metrics(self) -> Mapping[str, ServiceMetrics]:

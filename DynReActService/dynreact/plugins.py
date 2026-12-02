@@ -189,7 +189,7 @@ class Plugins:
                 if sink is not None:
                     sinks[sink.id()] = sink
             self._lot_sinks = sinks
-        return dict(self._lot_sinks)
+        return dict(self._lot_sinks) if self._lot_sinks is not None else {}
 
     def get_shifts_provider(self, if_exists: bool=False) -> ShiftsProvider:
         if self._shifts_provider is None and not if_exists:

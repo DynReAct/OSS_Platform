@@ -1,9 +1,8 @@
 import traceback
 import types
-import typing
 from datetime import datetime, timedelta, date, timezone
 from math import floor
-from typing import Literal, Any, Sequence
+from typing import Literal, Any, Sequence, Mapping, get_args
 import json
 
 import dash
@@ -14,6 +13,7 @@ import dash_ag_grid as dash_ag
 from dash.development.base_component import Component
 from pydantic import BaseModel, TypeAdapter
 
+from dynreact.base.EnergyService import EnergyService, EnergyKpiService
 from dynreact.base.LotsOptimizer import LotsOptimizer, LotsOptimizationAlgo, LotsOptimizationState
 from dynreact.base.PlantPerformanceModel import PlantPerformanceModel
 from dynreact.base.ResultsPersistence import ResultsPersistence
@@ -23,7 +23,7 @@ from dynreact.base.impl.MaterialAggregation import MaterialAggregation
 from dynreact.base.impl.ModelUtils import ModelUtils
 from dynreact.base.model import Equipment, Order, Lot, ProductionPlanning, ProductionTargets, EquipmentProduction, \
     MidTermTargets, ObjectiveFunction, Process, TargetLotSize, ProcessLotCreationSettings, OrderAssignment, \
-    PlannedWorkingShift, Snapshot, Site, MaterialClass
+    PlannedWorkingShift, Snapshot, Site, MaterialClass, EnergyType, EnergyKpi
 from pydantic.fields import FieldInfo
 
 from dynreact.app import state, config
@@ -422,6 +422,19 @@ def orders_tab():
 
 
 def settings_tab(init_method: Literal["heuristic", "duedate", "snapshot", "result"]|None, iterations: int):
+    energy_kpis = state.get_energy_kpi_services()
+    energy_types = set([kpi.energy_type for kpi in energy_kpis.values()])
+    energy_predictors: Mapping[EnergyType: EnergyService] ={k:v for k,v in {et: state.get_energy_service(et) for et in energy_types}.items() if v is not None}
+    energy_kpis = {k:v for k,v in energy_kpis.items() if v.energy_type in energy_predictors}
+    energy_kpi_comp_label = None
+    energy_kpi_comp = None
+    if len(energy_kpis) > 0:
+        energy_kpi_comp_label = html.Div("Energy KPIs:")
+        energy_kpi_comp = html.Div([
+            html.Div(dcc.Checklist(options=[{"value": "", "label": service, "description": f"Use energy KPI service {service}?"}],
+                     value=[""], id={"id": "lots2-energy-kpis", "service": service}),
+                     title=f"Use energy KPI service {service}?") for service in energy_kpis.keys()
+        ])
     return [
         html.H4("Lot creation settings", id="lots2-opti-tab-header"),
 
@@ -446,6 +459,7 @@ def settings_tab(init_method: Literal["heuristic", "duedate", "snapshot", "resul
                 # Note that 0 iterations actually makes sense... it will result in an optimized arrangement into lots of the selected orders, without altering the order
                 dcc.Input(type="range", id="lots2-num-iterations", min=0, max=1000, value=iterations, list="lots2-iterations-options")
             ], className="lots2-iterations-view"),
+            energy_kpi_comp_label, energy_kpi_comp,
             html.Div("Comment:", id="lots2-comment-label",
                      title="Add a comment, explaining for instance the settings applied (target weights, orders included, etc)"),
             html.Div(
@@ -817,7 +831,7 @@ def update_plants(snapshot: str,
             ltp_structure["_sum"] = sum(t.total_weight for t in targets.target_weight.values())
 
     target_weights: dict[int, float] = {plant: t.total_weight for plant, t in targets.target_weight.items()} if targets is not None else \
-                targets0 if isinstance(targets0, typing.Mapping) else {plant.id: targets0 for plant in plants}
+                targets0 if isinstance(targets0, Mapping) else {plant.id: targets0 for plant in plants}
     lots: dict[int, list[Lot]] = snapshot_obj.lots
     sp = state.get_snapshot_provider()
     now = DatetimeUtils.now()
@@ -901,7 +915,7 @@ def update_plants(snapshot: str,
         else:
             elements.append(html.Div())
         start_time = prev_lot_obj.end_time if prev_lot_obj is not None else snapshot_obj.timestamp
-        shifts: typing.Sequence[PlannedWorkingShift] = [shift for shift in shifts_provider.load(plant.id, start_time, max_end_time, limit=250) if shift.worktime > zero_duration]
+        shifts: Sequence[PlannedWorkingShift] = [shift for shift in shifts_provider.load(plant.id, start_time, max_end_time, limit=250) if shift.worktime > zero_duration]
         if len(shifts) == 0:
             fraction_duration = 0
         else:
@@ -963,7 +977,7 @@ def start_time_changed(date: str|None, time: str|None):
 
 def _targets_from_ltp(selected_row: dict[str, any], process: str, snapshot: Snapshot,
             num_shifts: int, site: Site, snapshot_provider: SnapshotProvider, horizon_hours: int,
-            equipment_ids: typing.Sequence[int] | None=None) -> ProductionTargets:
+            equipment_ids: Sequence[int] | None=None) -> ProductionTargets:
     start_time_ltp = DatetimeUtils.parse_date(selected_row.get("start_time_full"))
     solution_ltp = selected_row.get("id")
     persistence: ResultsPersistence = state.get_results_persistence()
@@ -1337,7 +1351,7 @@ def update_orders(snapshot: str, process: str, tab: str|None, check_hide_list: l
         if tp == str or tp == bool or tp == _none_type:
             return False
         if isinstance(tp, types.UnionType):
-            args: tuple[Any, ...] = typing.get_args(tp)
+            args: tuple[Any, ...] = get_args(tp)
             return float in args or int in args
         return False
 
@@ -1868,6 +1882,8 @@ def update_figure(history: list[float]|None):
           State("lots2-material-setpoints", "data"),
           State("lots2-custom-priority-store", "data"),
           State("lots2-details-plants", "children"),
+          State({"id": "lots2-energy-kpis", "service": ALL}, "id"),
+          State({"id": "lots2-energy-kpis", "service": ALL}, "value"),
 
           Input("lots2-active-tab", "data"),                               # as a workaround for the above problem we trigger on tab changes
           Input("lots2-target-weight", "data"),
@@ -1892,12 +1908,14 @@ def process_changed(snapshot: datetime|None,
                     perf_model_elements: list[Component]|None,
                     selected_order_rows: list[dict[str, any]] | None,
                     create_comment: str|None,
-                    order_data: dict[str, Any] | None, # keys "snapshot", "process", "orders_selected_cnt", "orders_selected_weight"
+                    order_data: dict[str, Any] | None,  # keys "snapshot", "process", "orders_selected_cnt", "orders_selected_weight"
                     store_results0: list[Literal[""]],
                     #structure_sum: int|None,
                     material_structure: dict[str, any]|None,
                     orders_custom_priority_json: str|None,
                     components: list[Component]|None,
+                    energy_kpi_services: Sequence[Mapping[str, str]] | None,
+                    energy_kpi_service_checkstatus: Sequence[Sequence[Literal[""]]]|None,
                     _tab: Literal["targets", "orders", "settings"],
                     target_weight: float,
                     horizon_hours: int,
@@ -1908,6 +1926,12 @@ def process_changed(snapshot: datetime|None,
                     existing_solution: str|dash._callback.NoUpdate|None,
                     _, __, ___, _v, lang: str|None
                     ):
+    kpi_services: Sequence[str]|None = None
+    if energy_kpi_services is not None and energy_kpi_service_checkstatus is not None:
+        energy_service_indices = [idx for idx, check in enumerate(energy_kpi_service_checkstatus) if "" in check]
+        kpi_services = [energy_kpi_services[idx]["service"] for idx in energy_service_indices]
+        if len(kpi_services) == 0:
+            kpi_services = None
     warning_message = ""
     warning_class = "lots2-message-severe"
 
@@ -2028,7 +2052,7 @@ def process_changed(snapshot: datetime|None,
     # here start optimization
     start_disabled, error_msg, info_msg = check_start_optimization(changed_ids, process, snapshot, iterations, period_start, horizon_hours, selected_init_method,
                 existing_solution if selected_init_method == "result" else None, use_lot_range, append_to_lots, target_elements, perf_model_elements, material_structure,
-                orders_custom_priority, selected_order_rows, create_comment, store_results, _tab)
+                orders_custom_priority, selected_order_rows, create_comment, kpi_services, store_results, _tab)
     if len(warning_message) == 0 and info_msg is not None:
         warning_message = info_msg
     continue_started = False
@@ -2114,6 +2138,7 @@ def check_start_optimization(changed_ids: list[str], process: str|None, snapshot
                              #order_data: dict[str, str] | None,
                              selected_order_rows: list[dict[str, any]]|None,
                              create_comment: str|None,
+                             energy_kpi_service_ids: Sequence[str]|None,
                              store_results: bool, tab: Literal["targets", "orders", "settings"]) -> tuple[bool, str|None, str | None]:
     """
     :return:
@@ -2162,6 +2187,19 @@ def check_start_optimization(changed_ids: list[str], process: str|None, snapshot
             optimization_algo: LotsOptimizationAlgo = state.get_lots_optimization()
             parameters: dict[str, any]|None = None
             perf_models: list[PlantPerformanceModel] = None
+            energy_kpi_services: dict[EnergyKpi, dict[EnergyType, EnergyKpiService]] | None = None
+            energy_services: Mapping[EnergyType, EnergyService] | None = None
+
+            if energy_kpi_service_ids is not None:
+                all_kpi_services = [service for s_id, service in state.get_energy_kpi_services().items() if s_id in energy_kpi_service_ids]
+                energy_kpi_services = {}
+                energy_types = set()
+                for kpi in all_kpi_services:
+                    if kpi.kpi not in energy_kpi_services:
+                        energy_kpi_services[kpi.kpi] = {}
+                    energy_kpi_services[kpi.kpi][kpi.energy_type] = kpi
+                    energy_types.add(kpi.energy_type)
+                energy_services = {et: state.get_energy_service(et) for et in energy_types}
             if existing_solution is not None:
                 optimization_state = persistence.load(snapshot, process, existing_solution)
                 initial_solution = optimization_state.current_solution
@@ -2223,11 +2261,13 @@ def check_start_optimization(changed_ids: list[str], process: str|None, snapshot
                 raise Exception("No orders included")  # TODO
             if create_comment is not None and len(create_comment) > 0 and parameters is not None:
                 parameters["comment"] = create_comment
-            shifts: typing.Mapping[int, Sequence[PlannedWorkingShift]] = state.get_shifts_provider().load_all(targets.period[0], targets.period[0] + timedelta(days=8), equipments=list(targets.target_weight.keys()), limit=250)
+            shifts: Mapping[int, Sequence[PlannedWorkingShift]] = state.get_shifts_provider().load_all(targets.period[0], targets.period[0] + timedelta(days=8), equipments=list(targets.target_weight.keys()), limit=250)
             optimization: LotsOptimizer[any] = optimization_algo.create_instance(process,
                     snapshot_obj, state.get_cost_provider(), targets=targets, initial_solution=initial_solution, min_due_date=None,
                     best_solution=best_solution, history=history, parameters=parameters, orders=orders, performance_models=perf_models,
-                    orders_custom_priority=orders_custom_priority, shifts=shifts)   # TODO due date?
+                    orders_custom_priority=orders_custom_priority, shifts=shifts,
+                    energy_kpi_services=energy_kpi_services, energy_services=energy_services
+            )   # TODO due date?
             time_id: str = DatetimeUtils.format(DatetimeUtils.now(), use_zone=False).replace("-", "").replace(":", "").replace("T", "")
             lot_creation_listener = FrontendOptimizationListener(id=process + "_" + time_id if existing_solution is None else existing_solution,
                 persistence=persistence, store_results=store_results, optimization=optimization, initial_state=optimization_state, parameters=parameters)
@@ -2712,7 +2752,7 @@ def _lot_info(lot: Lot) -> str:
     return result
 
 
-def _previous_and_next_process_ids(processes: typing.Sequence[Process], proc: str, prev_incl: bool=True, next_incl: bool=True) -> tuple[list[Process]|None, list[Process]|None]:
+def _previous_and_next_process_ids(processes: Sequence[Process], proc: str, prev_incl: bool=True, next_incl: bool=True) -> tuple[list[Process]|None, list[Process]|None]:
     previous_procs = None
     next_procs = None
     if prev_incl:

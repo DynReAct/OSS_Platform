@@ -606,7 +606,7 @@ class LotsOptimizationAlgo:
                 metrics.append(Histogram(id="backlog_count", labels={"process": proc}, data=stats.backlog_count, buckets=[10, 75, 200])),
                 metrics.append(Histogram(id="backlog_weight", labels={"process": proc}, data=stats.backlog_size, buckets=[500, 5000])),
                 metrics.append(Histogram(id="iteration_duration_seconds", labels={"process": proc},
-                                         data=[int(d / i) for d, i in zip(stats.durations_seconds, stats.iterations)], buckets=[4, 15, 60])),
+                                         data=[int(d / i) if i > 0 else 0 for d, i in zip(stats.durations_seconds, stats.iterations)], buckets=[4, 15, 60])),
         return ServiceMetrics(service_id="midtermplanning", metrics=metrics)
 
     @staticmethod

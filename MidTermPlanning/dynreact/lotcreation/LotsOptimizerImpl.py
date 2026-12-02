@@ -1282,13 +1282,12 @@ class CTabuWorker:
                     best_solution = new_sol
                     best_objective = total_objectives
         set_later = False
-        if best_solution.lots is None:
+        if best_solution is not None and best_solution.lots is None:
             set_later = True
             best_solution.lots = ModelUtils.lots_for_assignments(plants, snapshot, best_solution.order_assignments, targets.period[0],
                                                         previous_orders=previous_orders, shifts=self.tabu_search._shifts)[0]
         return best_swap, best_solution, best_objective
 
-    # TODO energy evaluation of updated plant status objects
     def _eval_dummy_swap(self, swap: TabuSwap) -> tuple[ProductionPlanning, ObjectiveFunction]:
         targets: ProductionTargets = self.tabu_search._targets
         costs: CostProvider = self.tabu_search._costs

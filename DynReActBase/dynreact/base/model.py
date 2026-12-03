@@ -239,6 +239,8 @@ class Order(Model, Generic[MATERIAL_PROPERTIES], arbitrary_types_allowed=True):
     "Number of units in this order"
     quality_locks: int = 0
     "Number of units with quality locks in this order"
+    locations: Mapping[str, int]|None = None
+    "Keys: hall/storage location ids, values: material units count"
     material_classes: Mapping[str, str] = {}
     "Keys: material category id, values: material class ids"
     allowed_equipment: Sequence[int]   # TODO dict[process, list[int]]?

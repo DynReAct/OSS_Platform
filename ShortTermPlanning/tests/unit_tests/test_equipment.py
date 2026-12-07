@@ -9,7 +9,8 @@ The auction protocol these tests protect:
 * Each ``COUNTERBID`` becomes a bid whose profit is the offered price minus the production cost.
 * After ``COUNTERBID_WAIT`` seconds without new bids, the best bid is asked for confirmation, one
   material at a time. With no bids left, the equipment announces its end to the LOG and ends.
-* A confirmed material moves the equipment to the next round. Reaching the target tonnage ends it.
+* A confirmed material closes the round: the equipment tells the LOG with ``ROUNDEND`` and bids again
+  when the LOG sends ``NEXTROUND``. Reaching the target tonnage ends it.
 """
 import time
 from datetime import datetime, timezone
@@ -201,7 +202,8 @@ def test_confirmation_from_the_asked_material_moves_to_the_next_round(equipment:
     assert equipment.previous_price == 8.0 and equipment.accumulated_tons == 20.0
     assert equipment.round_number == 1 and equipment.agent == f"EQUIPMENT:{TOPIC}:3:1"
     assert equipment.bids == [] and equipment.bid_to_confirm == {}
-    assert "BID" in _actions(sent)                          # the next round starts bidding again
+    assert _actions(sent) == ["ROUNDEND"]                   # the next round waits for NEXTROUND from the LOG
+    assert sent.call_args.kwargs["payload"] == {"equipment": "3", "round": 1}
 
 
 def test_confirmation_from_another_material_is_an_error(equipment: Equipment, sent: MagicMock) -> None:
@@ -231,6 +233,22 @@ def test_assigned_removes_the_material_from_the_open_bids(equipment: Equipment) 
     equipment.bids = [{"material": "m1"}, {"material": "m2"}]
     equipment.handle_assigned_action({"payload": {"id": "m1"}})
     assert [bid["material"] for bid in equipment.bids] == ["m2"]
+
+
+# ---------------------------------------------------------------- NEXTROUND
+
+def test_nextround_starts_the_round_the_equipment_waits_for(equipment: Equipment, sent: MagicMock) -> None:
+    equipment.round_number = 1
+    equipment.handle_nextround_action({"topic": TOPIC, "payload": {"round": 1}})
+    assert "BID" in _actions(sent) and equipment.last_bid_time is not None
+
+
+@pytest.mark.parametrize("round_number, started", [(2, False), (1, True)])
+def test_other_or_repeated_nextround_is_ignored(equipment: Equipment, sent: MagicMock, round_number: int, started: bool) -> None:
+    equipment.round_number = round_number
+    equipment.last_bid_time = time.perf_counter() if started else None
+    equipment.handle_nextround_action({"topic": TOPIC, "payload": {"round": 1}})
+    sent.assert_not_called()
 
 
 # ---------------------------------------------------------------- CREATE

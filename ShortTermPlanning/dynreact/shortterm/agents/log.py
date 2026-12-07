@@ -41,6 +41,8 @@ LOG_RETENTION_DAYS = 30.0
 "Default age in days after which a log file of the log folder is removed"
 LOG_PURGE_INTERVAL = 3600.0
 "Seconds between two purges of the log folder by the parent LOG"
+ROUND_TIMEOUT = 600.0
+"Default seconds the LOG waits for the equipments that have not closed the round before leaving them out"
 
 
 def _env_number(name: str, default: float) -> float:
@@ -201,7 +203,7 @@ class Log(Agent):
             'CREATE': self.handle_create_action, 'CHECK': self.handle_check_action, 'WRITE': self.handle_write_action,
             'PINGANSWER': self.handle_pinganswer_action, "ASKRESULTS": self.handle_askresults_action,
             "ISAUCTIONACTIVE": self.handle_is_auction_started_action, "RECIEVEERROR": self.handle_receive_error_action,
-            "EQUIPMENTFINISHED": self.handle_equipmentfinished_action
+            "EQUIPMENTFINISHED": self.handle_equipmentfinished_action, "ROUNDEND": self.handle_roundend_action
         })
 
         # To handle the start of the auction
@@ -212,6 +214,11 @@ class Log(Agent):
         self.finished_equipments = set()
         self.auction_end_requested = False
         self.auction_completed = False
+
+        # To keep every equipment in the same round
+        self.current_round = 0
+        self.ready_equipments = set()
+        self.round_started_at = None
 
         if manager:
             self.handler = DockerManager(tag=f"log{DOCKER_REPLICA}")
@@ -554,7 +561,56 @@ class Log(Agent):
                 "All participating equipments finished. Waiting for results retrieval before shutdown.",
                 "85a1f6ff-57db-4dcb-a246-44734201e175"
             )
+        self.start_next_round_if_ready()
         return 'CONTINUE'
+
+    def handle_roundend_action(self, dctmsg: dict) -> str:
+        """Record that one equipment has closed the current round and is waiting for the next one."""
+        payload = dctmsg.get("payload", {})
+        equipment_key = str(payload.get("equipment"))
+        if payload.get("round") != self.current_round + 1 or equipment_key in self.finished_equipments:
+            self.write_log(
+                f"Ignoring ROUNDEND of equipment {equipment_key} for round {payload.get('round')}. "
+                f"Current round: {self.current_round}.",
+                "d2f80238-01de-4bcb-8b70-5f7565633cbb"
+            )
+            return 'CONTINUE'
+
+        self.ready_equipments.add(equipment_key)
+        if self.verbose > 1:
+            self.write_log(
+                f"Equipment {equipment_key} closed round {self.current_round}. Progress: "
+                f"{len(self.ready_equipments)} / {len(self.expected_equipments - self.finished_equipments)}.",
+                "0f3c4cc3-bb57-4e66-8c1e-5ce448a71f0d"
+            )
+        self.start_next_round_if_ready()
+        return 'CONTINUE'
+
+    def start_next_round_if_ready(self) -> None:
+        """Start the next round when every equipment still bidding has closed the current one."""
+        active_equipments = self.expected_equipments - self.finished_equipments
+        if not self.auction_start or not active_equipments or not active_equipments <= self.ready_equipments:
+            return
+
+        self.current_round += 1
+        self.ready_equipments = set()
+        self.round_started_at = time.monotonic()
+        sendmsgtopic(
+            producer=self.producer,
+            tsend=self.topic,
+            topic=self.topic,
+            source=self.agent,
+            dest="EQUIPMENT:" + self.topic + ":.*",
+            action="NEXTROUND",
+            payload={"round": self.current_round},
+            vb=self.verbose
+        )
+        if self.verbose > 1:
+            self.write_log(
+                f"All active equipments closed the previous round. Starting round {self.current_round} "
+                f"with {len(active_equipments)} equipments.",
+                "9bf8d3de-67d7-4e70-9bdd-e066b34205e1"
+            )
 
     def count_agents(self, agent_type: str) -> Any:
         """
@@ -633,6 +689,7 @@ class Log(Agent):
             vb=self.verbose
         )
         self.auction_start = True
+        self.round_started_at = time.monotonic()
         if self.verbose > 1:
             self.write_log(f"The auction has started!", "f9ea052e-b0e9-43b0-9368-acf295f28e56")
         return 'CONTINUE'
@@ -705,6 +762,20 @@ class Log(Agent):
         :rtype:  str
         """
         self.purge_logs_if_due()
+
+        # Leave out the equipments that do not close the round in time, so the others do not wait forever
+        round_timeout = _env_number("DYNREACT_ROUND_TIMEOUT", ROUND_TIMEOUT)
+        if self.ready_equipments and time.monotonic() - self.round_started_at > round_timeout:
+            for equipment_key in self.expected_equipments - self.finished_equipments - self.ready_equipments:
+                self.write_log(
+                    f"Equipment {equipment_key} did not close round {self.current_round} "
+                    f"within {round_timeout:.0f}s. Leaving it out of the auction.",
+                    "0abcf7b2-4557-4886-80a2-86611d7f5d3c"
+                )
+                self.handle_equipmentfinished_action(
+                    dict(payload={"equipment": equipment_key, "reason": "round_timeout"})
+                )
+
         start_conditions = [self.total_num_agents is not None, not self.auction_start]
         if all(start_conditions) and len(self.present_agents) == self.total_num_agents:
             if self.verbose > 1:

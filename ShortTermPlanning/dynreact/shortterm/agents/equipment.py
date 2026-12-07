@@ -152,7 +152,8 @@ class Equipment(Agent):
         self.action_methods.update({
             'CREATE': self.handle_create_action, 'START': self.handle_start_action,
             'COUNTERBID': self.handle_counterbid_action, 'ASKCONFIRM': self.handle_askconfirm_action,
-            'CONFIRM': self.handle_confirm_action, 'ASSIGNED': self.handle_assigned_action
+            'CONFIRM': self.handle_confirm_action, 'ASSIGNED': self.handle_assigned_action,
+            'NEXTROUND': self.handle_nextround_action
         })
         
         if manager:
@@ -212,7 +213,8 @@ class Equipment(Agent):
     def move_to_next_round(self, material_params: dict) -> str:
         """
         Moves the equipment to the next round by updating its status according to the assigned material's parameters,
-        updating its name with the next round number, and starting the round.
+        updating its name with the next round number, and telling the LOG that it has closed its round.
+        The round starts when the LOG sends NEXTROUND, once every equipment has closed the previous one.
 
         :param dict material_params:
         :return: Status of the handling.
@@ -248,12 +250,34 @@ class Equipment(Agent):
             self.start_time += timedelta(seconds=self.current_order_length / self.operation_speed)
 
         self.current_order_length = None
+        sendmsgtopic(
+            producer=self.producer,
+            tsend=self.topic,
+            topic=self.topic,
+            source=self.agent,
+            dest="LOG:" + self.topic,
+            action="ROUNDEND",
+            payload={"equipment": self.logical_equipment_id(), "round": self.round_number},
+            vb=self.verbose
+        )
+        return 'CONTINUE'
+
+    def handle_nextround_action(self, dctmsg: dict) -> str:
+        """
+        Handles the NEXTROUND action. The LOG sends it when every equipment has closed the previous round.
+        It starts the round if it is the one this equipment is waiting for and it has not started it yet.
+
+        :param dict dctmsg: Message dictionary
+        :return: Status of the handling
+        :rtype: str
+        """
+        if dctmsg['payload']['round'] != self.round_number or self.last_bid_time is not None:
+            return 'CONTINUE'
         full_msg = dict(
             source=self.agent, dest=self.agent, topic=self.topic, action='START',
             payload=dict(price=self.previous_price)
         )
-        self.handle_start_action(full_msg)
-        return 'CONTINUE'
+        return self.handle_start_action(full_msg)
 
     def handle_create_action(self, dctmsg: dict) -> str:
         """

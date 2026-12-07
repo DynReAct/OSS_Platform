@@ -8,6 +8,8 @@ The auction protocol these tests protect:
 
 * The LOG pings the agents, counts the ones present and starts the auction exactly once, when all are there.
 * It records every ``CONFIRM`` exchanged in the topic as an assignment of a material to an equipment.
+* It starts each round with ``NEXTROUND`` once every equipment still bidding has closed the previous one
+  with ``ROUNDEND``. An equipment that does not close it in time is left out.
 * When every expected equipment has finished and the results have been served, it ends the auction once.
 """
 import logging
@@ -239,6 +241,38 @@ def test_a_fatal_error_of_an_agent_discards_the_results_and_ends_the_auction(log
         assert log.handle_receive_error_action({"source": "MATERIAL:x:1", "payload": {}}) == "CONTINUE"
     assert log.results == {}
     end.assert_called_once()
+
+
+# ---------------------------------------------------------------- rounds
+
+def test_the_next_round_starts_once_every_equipment_closed_the_current_one(log: Log, sent: MagicMock) -> None:
+    _started_with_two_equipments(log)
+    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
+    sent.assert_not_called()                                   # equipment 4 is still bidding
+    log.handle_roundend_action({"payload": {"equipment": "4", "round": 1}})
+    kwargs = sent.call_args.kwargs
+    assert kwargs["action"] == "NEXTROUND" and kwargs["dest"] == f"EQUIPMENT:{TOPIC}:.*"
+    assert kwargs["payload"] == {"round": 1}
+    assert log.current_round == 1 and log.ready_equipments == set()
+
+
+def test_a_finished_equipment_does_not_block_the_round(log: Log, sent: MagicMock) -> None:
+    _started_with_two_equipments(log)
+    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
+    log.handle_equipmentfinished_action({"payload": {"equipment": "4"}})
+    assert sent.call_args.kwargs["action"] == "NEXTROUND"
+
+
+def test_a_late_equipment_is_left_out_of_the_round(log: Log, sent: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYNREACT_ROUND_TIMEOUT", "10")
+    _started_with_two_equipments(log)
+    log.round_started_at = time.monotonic() - 11
+    log.callback_before_message()
+    assert log.finished_equipments == set()                    # nobody has closed the round, so nobody is late
+    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
+    log.callback_before_message()
+    assert log.finished_equipments == {"4"}
+    assert sent.call_args.kwargs["action"] == "NEXTROUND"
 
 
 # ---------------------------------------------------------------- CREATE

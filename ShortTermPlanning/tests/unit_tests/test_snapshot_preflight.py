@@ -98,12 +98,20 @@ def test_broken_initial_cost_provider_is_detected(setup, capsys):
     assert 'COST_STATUS_7: HTTP_503' in capsys.readouterr().out
 
 
-def test_unreachable_backend_does_not_leak_exception_url(setup, capsys):
+@pytest.mark.parametrize("error_type", [
+    requests.ConnectionError,
+    requests.exceptions.SSLError,
+    requests.exceptions.ProxyError,
+    requests.ConnectTimeout,
+    requests.ReadTimeout,
+])
+def test_request_failure_reports_type_without_leaking_url(setup, capsys, error_type):
     def fail(*args, **kwargs):
-        raise requests.ConnectionError(BASE)
+        raise error_type(BASE)
+
     assert preflight.main(fail) == 1
     output = capsys.readouterr().out
-    assert 'REQUEST_FAILED' in output
+    assert f"SITE: REQUEST_FAILED ({error_type.__name__};" in output
     assert BASE not in output
 
 

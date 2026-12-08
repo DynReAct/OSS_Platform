@@ -37,8 +37,10 @@ def main(get=None):
     def read(path, label, **kwargs):
         try:
             response = get(base + path, timeout=(4, 30), **kwargs)
-        except requests.RequestException:
-            raise PreflightFailure(f"{label}: REQUEST_FAILED (endpoint/details withheld)") from None
+        except requests.RequestException as exc:
+            raise PreflightFailure(
+                f"{label}: REQUEST_FAILED ({type(exc).__name__}; endpoint/details withheld)"
+            ) from None
         if not response.ok:
             raise PreflightFailure(f"{label}: HTTP_{response.status_code} (endpoint/body withheld)")
         try:

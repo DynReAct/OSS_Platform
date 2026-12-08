@@ -167,4 +167,5 @@ out/
 ShortTermPlanning/dynreact/shortterm/config.cnf
 coa.json
 
-
+# Do not update RAS snapshots
+2026*.csv

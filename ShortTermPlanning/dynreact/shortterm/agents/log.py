@@ -311,7 +311,11 @@ class Log(Agent):
             material_name = dctmsg['source'].split(':')[-1]  # MATERIAL:DynReact-UE9L5LJASTQ1:1003937408 -> 1003937408
             equipment_name = dctmsg['dest'].split(':')[-2]  # EQUIPMENT:DynReact-UE9L5LJASTQ1:14:0 -> 14
             round_number = dctmsg['dest'].split(':')[-1]  # EQUIPMENT:DynReact-UE9L5LJASTQ1:14:0 -> 0
-            stdat = dctmsg['payload']['material_params']['order']
+            material_params = dctmsg['payload']['material_params']
+            stdat = material_params['order'].copy()
+            if "auction_weight_tons" in material_params:
+                stdat["auction_material_id"] = material_name
+                stdat["auction_weight_tons"] = material_params["auction_weight_tons"]
             costs = dctmsg['payload']['costs']
             stdat.pop('material', None)
             stdat['round'] = round_number

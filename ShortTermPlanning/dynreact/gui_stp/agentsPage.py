@@ -26,6 +26,7 @@ from dynreact.shortterm.short_term_planning import (
     genauction,
     ask_results,
     normalize_auction_results,
+    oss_auction_material_weights,
 )
 from dynreact.gui.localization import Localization
 from dynreact.gui.pages.session_state import language
@@ -786,57 +787,41 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lm
     """
 
     equip_configs = {}
-    o_mats: list[Any] = []
     for i, plant_name in enumerate(plnts):
         equip_configs[plant_name] = {
             "start_time": dates[i]
         }
 
-    # Set up auction details
-    auction.code = reftxt
-    auction.equip = list(plnts)
-    auction.resul = {}
+    current, _, snapshot = _get_page_context()
+    if snapshot is None or current is None:
+        text = "No active snapshot is available to resolve the selection."
+        return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, JobStatus.E, dash.no_update
+
+    selected = lmats or []
+    assigned = (amats or []) if ass_type == 'Yes' else []
     snpshot = current.strftime("%Y-%m-%dT%H:%M:%S%z")
-
-    # Prepare materials list based on type and assigned materials
-    if matype == 'Materials':
-        final_mats = lmats if lmats else []
-        if ass_type == 'Yes' and amats:
-            # Combine with assigned materials
-            final_mats = list(set(final_mats + amats))
-        os_mats = final_mats
-
-    else:  # Orders
-        # For Orders, we need special handling
-        o_mats = lmats if lmats else []
-        if ass_type == 'Yes' and amats:
-            # Combine with assigned materials
-            o_mats = list(set(o_mats + amats))
-
-        if snapshot is None:
-            text = "No active snapshot is available to resolve the selected orders."
-            return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, JobStatus.E, dash.no_update
-        os_mats = snapshot.get_material_selected_orders(o_mats, plnts, state.get_site())
-
-    # Create the auction
     try:
+        material_weights = oss_auction_material_weights(
+            snapshot, state.get_site(), plnts, matype, selected, assigned,
+        )
+        os_mats = list(material_weights)
         initialize_auction(
             topic=reftxt,
             snap_name=snpshot,
             resources=plnts,
             materials=os_mats,
             verbose=0,
-            equip_configs=equip_configs
+            equip_configs=equip_configs,
+            material_weights=material_weights,
         )
+        auction.equip = list(plnts)
+        auction.resul = {}
+        auction.snapshot = snpshot
 
-        # Set auction lists based on material type
-        # For Materials: lmats gets os_mats, omats is empty
-        # For Orders: omats gets the original o_mats list, lmats is empty
-        # smats gets os_mats (the converted list for Orders, or direct list for Materials)
-        if matype == 'Materials':
+        if matype in ('Materials', 'Coils'):
             auction.set_lists(reftxt, os_mats, matype, os_mats)
         else:  # Orders
-            auction.set_lists(reftxt, o_mats, matype, os_mats)
+            auction.set_lists(reftxt, list(dict.fromkeys(selected + assigned)), matype, os_mats)
 
         auction.auction_status = JobStatus.L
 
@@ -1061,7 +1046,8 @@ def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any) -> Any:
 
 
 def initialize_auction(topic: str, snap_name: str, resources: list,
-                       materials: list, verbose: int, equip_configs: dict) -> tuple[str, int]:
+                       materials: list, verbose: int, equip_configs: dict,
+                       material_weights: dict[str, float] | None = None) -> tuple[str, int]:
     """
     Starting the auction creation.
 
@@ -1104,6 +1090,7 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
         verbose=verbose,
         materials=materials,
         equip_configs=configs_by_id,
+        material_weights=material_weights,
     )
 
 

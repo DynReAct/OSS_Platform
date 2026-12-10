@@ -62,12 +62,8 @@ def material_weight_tons(material_params: dict) -> float:
     """
     Extract the tonnage represented by an assigned material/order.
 
-    The short-term auction confirms one representative material per order, so
-    target tonnage must be accumulated with order-level weights whenever they
-    are present. Some payloads still expose coil-level weights at the top level;
-    those are only used as a fallback when the embedded order does not provide
-    an aggregate value. OSS material payloads may not carry any weight, in which
-    case the function returns ``0.0`` and preserves existing behavior.
+    Explicit auction tonnage takes precedence. Older messages fall back to
+    order-level weights and then to weights on the representative material.
 
     :param dict material_params: Material parameters received in a confirmation.
     :return: Material/order weight in tons.
@@ -75,6 +71,10 @@ def material_weight_tons(material_params: dict) -> float:
     """
     if not isinstance(material_params, dict):
         return 0.0
+
+    auction_weight = _coerce_optional_float(material_params.get("auction_weight_tons"))
+    if auction_weight is not None:
+        return auction_weight
 
     order = material_params.get("order")
     if isinstance(order, dict):

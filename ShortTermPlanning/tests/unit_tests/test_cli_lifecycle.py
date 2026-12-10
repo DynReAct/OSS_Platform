@@ -88,19 +88,66 @@ def test_snapshot_error_in_real_auction_is_reported_and_cleans_the_lifecycle():
     clean.assert_called_once()
 
 
-def test_real_creation_still_loads_snapshot_and_transport_for_selected_materials():
+@pytest.mark.parametrize("auction_weight", [None, 0.0, 0.247237965])
+def test_real_creation_still_loads_snapshot_and_transport_for_selected_materials(auction_weight):
+    from dynreact.shortterm.agents.equipment import material_weight_tons
+
+    material_params = {"id": "MAT-1", "weight": 0.1, "order": {"target_weight": 150.0}}
+    weights = None if auction_weight is None else {"MAT-1": auction_weight}
     admin = MagicMock()
     with (patch.object(planning, "DataSetup") as data,
           patch.object(planning, "get_transport_times", return_value={}) as transport,
           patch.object(planning, "topic_exist", return_value=False),
           patch.object(planning, "sendmsgtopic") as sent):
         data.return_value.last_snapshot = "requested-snapshot"
-        data.return_value.get_material_params.return_value = {"id": "MAT-1"}
+        data.return_value.get_material_params.return_value = material_params
         _, count = planning.create_auction(["7"], MagicMock(), 0, act="REAL",
-                                          snapshot="requested-snapshot", materials=["MAT-1"], admin_client=admin)
+                                          snapshot="requested-snapshot", materials=["MAT-1"],
+                                          admin_client=admin, material_weights=weights)
     assert count == 3
     data.assert_called_once_with(verbose=0, snapshot_time="requested-snapshot")
     data.return_value.get_material_params.assert_called_once_with("MAT-1")
     transport.assert_called_once()
     equipment = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "EQUIPMENT:dynGEN")
     assert equipment["payload"]["snapshot"] == "requested-snapshot"
+    material = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "MATERIAL:dynGEN")
+    sent_params = material["payload"]["params"]
+    assert sent_params["order"]["target_weight"] == 150.0
+    assert "auction_weight_tons" not in material_params
+    assert material_weight_tons(sent_params) == (150.0 if auction_weight is None else auction_weight)
+
+
+def test_oss_order_and_coil_selections_use_their_own_tonnage():
+    from unittest.mock import Mock
+
+    from dynreact.base.model import Material, Snapshot
+
+    def coil(material_id, equipment_id, equipment_name, weight):
+        return Material(id=material_id, order="O", weight=weight, current_process=1,
+                        current_equipment=equipment_id, current_equipment_name=equipment_name)
+
+    snapshot = Snapshot.model_construct(material=[
+        coil("outside", 9, "OTHER", 100.0),
+        coil("a1", 1, "A", 0.25),
+        coil("a2", 1, "A", 0.75),
+        coil("b1", 2, "B", 8.0),
+    ])
+    site = Mock()
+    assert planning.oss_auction_material_weights(snapshot, site, ["A"], "Orders", ["O"], []) == {"a1": 1.0}
+    assert planning.oss_auction_material_weights(snapshot, site, ["A", "B"], "Orders", ["O"], []) == {
+        "a1": 1.0, "b1": 8.0
+    }
+    assert planning.oss_auction_material_weights(snapshot, site, ["A"], "Materials", ["a1", "a2"], []) == {
+        "a1": 0.25, "a2": 0.75
+    }
+    site.get_equipment_by_name.return_value.id = 1
+    site.get_equipment_by_name.return_value.storage_in = "S"
+    with patch.object(Snapshot, "get_material_equipment", return_value=["b1"]):
+        assert planning.oss_auction_material_weights(snapshot, site, ["A"], "Orders", [], ["O"]) == {"b1": 8.0}
+
+
+def test_result_normalization_preserves_distinct_materials_from_same_order():
+    first = {"id": "O", "auction_material_id": "a1", "round": 1}
+    second = {"id": "O", "auction_material_id": "a2", "round": 2}
+    latest = {**first, "round": 3}
+    assert planning.normalize_auction_results({"1": [first, second, latest]}) == {"1": [latest, second]}

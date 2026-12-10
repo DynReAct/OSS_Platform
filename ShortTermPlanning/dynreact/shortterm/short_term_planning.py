@@ -34,6 +34,7 @@ from confluent_kafka import Producer, Consumer
 from confluent_kafka.admin import AdminClient, NewTopic
 import configparser
 
+from dynreact.base.model import Site, Snapshot
 from dynreact.shortterm.common.functions import get_transport_times
 from dynreact.shortterm.common import VAction, sendmsgtopic, KeySearch, initialize_keysearch_from_runtime, create_callback_consumer, shared_topics
 from dynreact.shortterm.common.data.data_functions import end_auction
@@ -298,12 +299,56 @@ def _select_materials_by_equipment(
     }
 
 
+def oss_auction_material_weights(
+    snapshot: Snapshot, site: Site, equipment_names: list[str], material_mode: str,
+    selected: list[str], assigned: list[str],
+) -> dict[str, float]:
+    """Resolve OSS selections to representative material IDs and their auction tonnage."""
+    if material_mode in ("Materials", "Coils"):
+        return {
+            material_id: snapshot.get_material(material_id, do_raise=True).weight
+            for material_id in dict.fromkeys(selected + assigned)
+        }
+
+    selected_orders, assigned_orders = set(selected), set(assigned)
+    if not (selected_orders or assigned_orders):
+        return {}
+
+    assigned_material_ids = set()
+    if assigned_orders:
+        for name in equipment_names:
+            equipment = site.get_equipment_by_name(name, do_raise=True)
+            assigned_material_ids.update(
+                snapshot.get_material_equipment(site, name, equipment.storage_in, equipment.id)
+            )
+
+    local_weights = {}
+    representatives = {}
+    for coil in snapshot.material:
+        if coil.order not in selected_orders and coil.order not in assigned_orders:
+            continue
+        origin = coil.current_equipment
+        if origin is None:
+            continue
+        group = (coil.order, origin)
+        local_weights[group] = local_weights.get(group, 0.0) + coil.weight
+        if ((coil.order in selected_orders and coil.current_equipment_name in equipment_names)
+                or (coil.order in assigned_orders and coil.id in assigned_material_ids)):
+            representatives.setdefault(group, coil.id)
+
+    missing = (selected_orders | assigned_orders) - {order_id for order_id, _ in representatives}
+    if missing:
+        raise ValueError(f"Orders unavailable at the selected origins: {', '.join(sorted(missing))}")
+    return {coil_id: local_weights[group] for group, coil_id in representatives.items()}
+
+
 def create_auction(
         equipments: list[str], producer: Producer, verbose: int,
         snapshot: str | None = None, act: str | None = None, nmaterials: int | None = None,
         materials: list[str] | None = None, admin_client: AdminClient | None = None,
         equip_configs: dict[str, dict[str, Any]] | None = None,
-        target_tons: dict[str, int | float | str] | None = None) -> tuple[str, int]:
+        target_tons: dict[str, int | float | str] | None = None,
+        material_weights: dict[str, float] | None = None) -> tuple[str, int]:
     """
     Creates an auction by instructing the master LOG, EQUIPMENTS and MATERIAL to clone themselves to follow a new topic
 
@@ -315,6 +360,7 @@ def create_auction(
     :param str act: Preferred auction name, otherwise a random name will be assigned
     :param int nmaterials: Maximum number of cloned used for each equipment (default is to clone all). Can't be used along materials param
     :param list materials: Selected materials to generate the auction, can't be used along nmaterials
+    :param dict material_weights: Optional local tonnage by representative material ID.
     :param dict target_tons: Optional target tonnage by equipment id. Missing values default in the equipment agent.
 
     :return: Topic name of the auction and number of agents
@@ -330,6 +376,16 @@ def create_auction(
 
     # LOG-only lifecycle checks have no snapshot or transport dependency.
     data_setup = DataSetup(verbose=verbose, snapshot_time=snapshot) if equipments or materials else None
+
+    scoped_material_params = {}
+    if material_weights:
+        if materials is None or not material_weights.keys() <= set(materials):
+            raise ValueError("Material weights require matching explicit material IDs")
+        assert data_setup is not None
+        scoped_material_params = {
+            material: {**data_setup.get_material_params(material), "auction_weight_tons": weight}
+            for material, weight in material_weights.items()
+        }
 
     # Keep track of the number of agents created
     num_agents = 0
@@ -473,7 +529,8 @@ def create_auction(
             action="CREATE",
             payload=dict(
                 id=str(material),
-                params=data_setup.get_material_params(material),
+                params=scoped_material_params[material] if material in scoped_material_params
+                else data_setup.get_material_params(material),
                 transport_times=transport_times,
                 variables=KeySearch.dump_model()
             ),
@@ -744,14 +801,7 @@ def _equipment_order_scope(equipments: list[str], snapshot: str, nmaterials: int
 
 
 def normalize_auction_results(results: dict, order_scope: dict[str, set[str]] | None = None) -> dict:
-    """
-    Compact auction results to one entry per order and equipment.
-
-    Multiple materials can belong to the same order and trigger repeated
-    confirmations across rounds. The external auction result is expected to
-    represent unique orders per equipment, so we keep the most recent entry
-    for each order id within every equipment bucket.
-    """
+    """Keep the latest assignment per representative material, or per order for older results."""
     normalized_results = {}
 
     for equipment, assignments in results.items():
@@ -760,8 +810,8 @@ def normalize_auction_results(results: dict, order_scope: dict[str, set[str]] | 
             normalized_results[equipment] = assignments
             continue
 
-        latest_assignment_by_order = {}
-        assignment_order = []
+        latest_assignment = {}
+        assignment_keys = []
 
         for assignment in assignments:
             if not isinstance(assignment, dict):
@@ -779,22 +829,23 @@ def normalize_auction_results(results: dict, order_scope: dict[str, set[str]] | 
             if order_scope is not None and order_id not in order_scope.get(equipment_key, set()):
                 continue
 
-            if order_id not in latest_assignment_by_order:
-                assignment_order.append(order_id)
-                latest_assignment_by_order[order_id] = assignment
+            material_id = assignment.get("auction_material_id")
+            key = ("material", str(material_id)) if material_id is not None else ("order", order_id)
+            if key not in latest_assignment:
+                assignment_keys.append(key)
+                latest_assignment[key] = assignment
                 continue
 
-            previous_assignment = latest_assignment_by_order[order_id]
+            previous_assignment = latest_assignment[key]
             previous_round = int(previous_assignment.get("round", -1))
             current_round = int(assignment.get("round", -1))
 
             if current_round >= previous_round:
-                latest_assignment_by_order[order_id] = assignment
+                latest_assignment[key] = assignment
 
         normalized_results[equipment] = [
-            latest_assignment_by_order[order_id]
-            for order_id in assignment_order
-            if order_id in latest_assignment_by_order
+            latest_assignment[key]
+            for key in assignment_keys
         ]
 
     return normalized_results

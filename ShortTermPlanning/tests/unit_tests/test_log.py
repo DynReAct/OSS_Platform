@@ -128,6 +128,16 @@ def test_confirm_is_recorded_as_an_assignment_to_the_equipment(log: Log) -> None
     assert "material" not in entry                            # the bulky material data is not kept
 
 
+def test_confirm_preserves_the_material_identity_and_auction_weight(log: Log) -> None:
+    message = _confirm()
+    message["payload"]["material_params"]["auction_weight_tons"] = 0.25
+    log.callback_on_not_match(message)
+    entry = log.results["14"][0]
+    assert entry["id"] == "o1"
+    assert entry["auction_material_id"] == "1003"
+    assert entry["auction_weight_tons"] == 0.25
+
+
 def test_assignments_of_the_same_equipment_accumulate_in_order(log: Log) -> None:
     log.callback_on_not_match(_confirm(equipment=f"EQUIPMENT:{TOPIC}:14:0"))
     log.callback_on_not_match(_confirm(equipment=f"EQUIPMENT:{TOPIC}:14:1"))

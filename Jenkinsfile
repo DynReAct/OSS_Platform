@@ -60,19 +60,26 @@ node {
 
     stage('Checkout') {
         checkout scm
+        env.OSS_SOURCE_REVISION = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
     }
 
     stage('Build Docker Image') {
     sh '''
-        cd ShortTermPlanning
         docker image rm -f "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$IMAGE_NAME:$LATEST_IMAGE_TAG" >/dev/null 2>&1 || true
-        docker build \\
+        docker build -f ShortTermPlanning/Dockerfile \\
             --build-arg DOCKER_REGISTRY="$LOCAL_REGISTRY" \\
             --build-arg BUILD_DATE="\$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \\
             --build-arg JENKINS_BUILD_ID="$BUILD_ID" \\
             -t "$IMAGE_NAME:$BUILD_IMAGE_TAG" .
         docker tag "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$IMAGE_NAME:$LATEST_IMAGE_TAG"
     '''
+    }
+
+    stage('Verify Image Imports') {
+        sh '''
+        docker run --rm "$IMAGE_NAME:$IMAGE_TAG" \\
+          python -c 'from dynreact.base.model import Site, Snapshot; from dynreact.shortterm import short_term_planning'
+        '''
     }
 
     stage('OSS Snapshot Readiness') {
@@ -99,7 +106,7 @@ node {
           -e KAFKA_IP \\
           -e MESSAGING_TEST_KAFKA=1 \\
           "$IMAGE_NAME:$IMAGE_TAG" \\
-          python -m pytest -q -p no:cacheprovider \\
+          python -m pytest -q -p no:cacheprovider --import-mode=importlib \\
             /repo/ShortTermPlanning/tests/unit_tests/test_shared_messaging.py \\
             /repo/ShortTermPlanning/tests/unit_tests/test_cli_lifecycle.py \\
             /repo/ShortTermPlanning/tests/unit_tests/test_snapshot_preflight.py \\
@@ -112,7 +119,9 @@ node {
         sh '''
         docker tag "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$LOCAL_REGISTRY$IMAGE_NAME:$BUILD_IMAGE_TAG"
         docker tag "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$LOCAL_REGISTRY$IMAGE_NAME:$LATEST_IMAGE_TAG"
+        docker tag "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$LOCAL_REGISTRY$IMAGE_NAME:$OSS_SOURCE_REVISION"
         docker push "$LOCAL_REGISTRY$IMAGE_NAME:$BUILD_IMAGE_TAG"
+        docker push "$LOCAL_REGISTRY$IMAGE_NAME:$OSS_SOURCE_REVISION"
         docker push "$LOCAL_REGISTRY$IMAGE_NAME:$LATEST_IMAGE_TAG"
         '''
     }

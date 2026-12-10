@@ -39,13 +39,15 @@ ENV PIP_INDEX_URL=https://pypi.org/simple \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Copiamos el requirements.txt
-COPY requirements.txt ./
+COPY ShortTermPlanning/requirements.txt ./
+COPY DynReActBase/pyproject.toml DynReActBase/requirements.txt DynReActBase/README.md ./DynReActBase/
+COPY DynReActBase/dynreact/ ./DynReActBase/dynreact/
 
 # Creamos el entorno virtual, actualizamos pip/setuptools 
 # e instalamos requirements con --no-build-isolation para que flatdict instale bien
 RUN python -m venv /app/.venv && \
     /app/.venv/bin/pip install --upgrade pip wheel setuptools && \
-    /app/.venv/bin/pip install --no-build-isolation -r requirements.txt
+    /app/.venv/bin/pip install --no-build-isolation -r requirements.txt ./DynReActBase
 
 
 FROM python:3.12.3
@@ -79,21 +81,21 @@ COPY --from=builder ${VIRTUAL_ENV} ${VIRTUAL_ENV}
 # Copy only the shared library from the builder stage
 COPY --from=builder /usr/lib/lib* /usr/lib/
 
-COPY dynreact/shortterm/common/ ./shortterm/dynreact/shortterm/common/
+COPY ShortTermPlanning/dynreact/shortterm/common/ ./shortterm/dynreact/shortterm/common/
 # IMPORTANTE: Copiamos la carpeta entera para que __main__.py quede en su sitio correcto
-COPY dynreact/shortterm/agents/ ./shortterm/dynreact/shortterm/agents/
+COPY ShortTermPlanning/dynreact/shortterm/agents/ ./shortterm/dynreact/shortterm/agents/
 
-COPY dynreact/shortterm/__init__.py ./shortterm/dynreact/shortterm/
-COPY dynreact/shortterm/ShortTermPlanning.py ./shortterm/dynreact/shortterm/
-COPY dynreact/shortterm/short_term_planning.py ./shortterm/dynreact/shortterm/
-COPY dynreact/shortterm/replace_base.py ./shortterm/dynreact/shortterm/
-COPY dynreact/shortterm/shorttermtargets.py ./shortterm/dynreact/shortterm/
-COPY dynreact/shortterm/timedelay.py ./shortterm/dynreact/shortterm/
-COPY data/stp_context.json /app/data/stp_context.json
+COPY ShortTermPlanning/dynreact/shortterm/__init__.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/dynreact/shortterm/ShortTermPlanning.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/dynreact/shortterm/short_term_planning.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/dynreact/shortterm/replace_base.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/dynreact/shortterm/shorttermtargets.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/dynreact/shortterm/timedelay.py ./shortterm/dynreact/shortterm/
+COPY ShortTermPlanning/data/stp_context.json /app/data/stp_context.json
 
 RUN groupadd -r appgroup && useradd -r -u 1050 -g appgroup appuser
 RUN groupadd docker
 RUN usermod -aG docker appuser
 
-COPY extras/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY ShortTermPlanning/extras/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

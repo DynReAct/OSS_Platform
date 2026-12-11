@@ -188,7 +188,7 @@ The service validates the next material and invokes the cost provider with
 Providers used by this endpoint must support this empty-line update.
 
 `SampleCostProvider` returns a deep copy with the new order/material, one lot,
-its material weight (or order weight in order mode), updated order count,
+the applicable transition weight, updated order count,
 remaining target weight and objective. The first transition adds zero setup
 cost; the overall objective may still include production and logistics terms.
 The response `costs` remains an objective object, not a scalar zero. The STP
@@ -202,17 +202,35 @@ that state. For FIN02, assigning order7 (995 mm) to an empty line costs zero;
 then order3 (980 mm, same finishing type) adds 2.5. With material weights 11 t
 and 15 t and a 100 t target, remaining weight must change 100 -> 89 -> 74 t.
 
+### Auction tonnage in stateful costs
+
+For an auction by order, ShortTermPlanning sends the representative material ID
+as `next_material` and the combined weight of the order's materials at the
+selected equipment as `auction_weight_tons`. The ID identifies the material for
+transition rules and simulated state. The supplied weight, in tonnes, is the
+amount deducted from `status.planning.delta_weight`. Providers that maintain
+lot weights use the same tonnage. For example, a 100 t target becomes 73 t after assigning a 27 t group
+represented by an 11 t material.
+
+`auction_weight_tons` is optional and must be finite and non-negative when
+supplied. If omitted or null, the service uses the weight of the next material,
+or the order's actual weight for an order-only request. The same contract
+applies to the first assignment on an empty line and to subsequent transitions.
+
 Run the agent/HTTP/provider regression (no Kafka or Docker required):
 
 ```sh
 PYTHONPATH=OSS_Platform/DynReActService:OSS_Platform/DynReActBase:OSS_Platform/SampleUseCase:OSS_Platform/ShortTermPlanning:OSS_Platform/MidTermPlanning python OSS_Platform/ShortTermPlanning/tests/regression/test_empty_line_costs.py
 ```
 
-Deployment requires updating DynReActService, SampleUseCase and ShortTermPlanning
-in the service environment. Rebuild the ShortTermPlanning agent image and deploy
+Deploy the updated DynReActBase, DynReActService, MidTermPlanning and the
+configured cost provider (SampleUseCase for OSS or LotCreationRas for RAS).
+Update ShortTermPlanning in the environment hosting the auction UI as applicable.
+Rebuild the ShortTermPlanning agent image and deploy
 the parents with that image when no auctions are active; a service restart alone
 does not update code inside Docker agents. Existing children keep their old code.
-Validate a new auction and confirm the stateful requests and advancing order IDs.
+Validate a new order auction and confirm that the stateful requests carry
+`auction_weight_tons` and that the returned `delta_weight` reflects that tonnage.
 The existing HTTP-error fallback in the agent still returns zero with unchanged
 state; HTTP errors must therefore be checked separately from valid zero-cost
 first assignments.

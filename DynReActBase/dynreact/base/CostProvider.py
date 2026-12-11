@@ -107,11 +107,13 @@ class CostProvider:
                                   target_structure=target_structure, total_priority=total_priority, previous_orders=previous_orders, lots=lots)
 
 
-    def update_transition_costs(self, plant: Equipment, current: Order, next: Order, status: EquipmentStatus, snapshot: Snapshot,
+    def update_transition_costs(self, plant: Equipment, current: Order | None, next: Order, status: EquipmentStatus, snapshot: Snapshot,
                                 new_lot: bool, current_material: Material | None = None, next_material: Material | None = None,
-                                orders_custom_priority: dict[str, int]|None=None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                                orders_custom_priority: dict[str, int]|None=None,
+                                *, auction_weight_tons: float | None = None) -> tuple[EquipmentStatus, ObjectiveFunction]:
         """
-        Intended to be called by the lot creation, which first needs to check whether a new lot has to be created
+        Intended to be called by the lot creation, which first needs to check whether a new lot has to be created.
+        auction_weight_tons overrides the weight of the next material or order for this transition.
         """
         raise Exception("not implemented")
 

@@ -49,7 +49,8 @@ class SimpleCostProvider(CostProvider):
 
     def update_transition_costs(self, plant: Equipment, current: Order | None, next: Order, status: EquipmentStatus, snapshot: Snapshot,
                                 new_lot: bool, current_material: Material | None = None, next_material: Material | None = None,
-                                orders_custom_priority: dict[str, int]|None=None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                                orders_custom_priority: dict[str, int]|None=None,
+                                *, auction_weight_tons: float | None = None) -> tuple[EquipmentStatus, ObjectiveFunction]:
         current_id: str|None = None if current is None else current.id
         if status.current_order == "":
             status.current_order = None
@@ -79,7 +80,8 @@ class SimpleCostProvider(CostProvider):
                 new_status.planning.target_fct += self._new_lot_costs
         if new_order:
             new_status.planning.orders_count += 1
-        next_weight = next.actual_weight if next_material is None else next_material.weight
+        next_weight = auction_weight_tons if auction_weight_tons is not None else (
+            next.actual_weight if next_material is None else next_material.weight)
         new_delta_weight = status.planning.delta_weight - next_weight
         new_status.planning.delta_weight = new_delta_weight
         new_status.planning.target_fct = new_status.planning.target_fct - self._weight_deviation_costs(status.planning.delta_weight) \

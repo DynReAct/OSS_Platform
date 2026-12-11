@@ -76,6 +76,19 @@ class EmptyLineCostsTest(TestCase):
             self.assertEqual(first['current_order'], 'order7')
             self.assertEqual(first['planning']['delta_weight'], 89)
 
+    def test_agent_sends_auction_weight_for_empty_and_running_line(self):
+        initial = self.status.model_dump(mode='json')
+        with patch.object(agent, 'load_url_json_post', side_effect=self.post) as calls:
+            _, first = agent.get_transition_cost_and_status(
+                dict(self.params(0), auction_weight_tons=27), initial, 0)
+            self.assertEqual(calls.call_args.kwargs['payload']['auction_weight_tons'], 27)
+            _, second = agent.get_transition_cost_and_status(
+                dict(self.params(1), auction_weight_tons=19), first, 0)
+
+        self.assertEqual(first['planning']['delta_weight'], 73)
+        self.assertEqual(second['planning']['delta_weight'], 54)
+        self.assertEqual(second['planning']['lot_weights'], [46])
+
     def test_http_response_explicitly_contains_zero_transition_cost(self):
         response = self.post('/costs/transitions-stateful', dict(
             equipment=7, snapshot_id=self.snapshot.timestamp.isoformat(), current_order=None,

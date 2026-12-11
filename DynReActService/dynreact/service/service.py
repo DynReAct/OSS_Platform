@@ -543,11 +543,14 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
         if (current_order is not None and current_coil is None) or next_coil is None:
             raise HTTPException(status_code=404, detail=f"Current/Next coil {transition.current_material}/{transition.next_material} not found")
 
+    weight_override = ({"auction_weight_tons": transition.auction_weight_tons}
+                       if transition.auction_weight_tons is not None else {})
+
     if current_order is None:
         # A zero setup cost still consumes material and establishes the simulated state.
         new_status, objective = costs.update_transition_costs(
             plant, None, next_order, status, snapshot, new_lot=True,
-            current_material=None, next_material=next_coil,
+            current_material=None, next_material=next_coil, **weight_override,
         )
         return TransitionInfo(status=new_status, costs=objective)
 
@@ -557,7 +560,8 @@ def target_function_update(transition: EquipmentTransitionStateful, username = u
     optimizer: LotsOptimizer = state.get_lots_optimization().create_instance(plant.process, snapshot, _get_cost_provider(),
                                                                     initial_solution=initial_solution, targets=targets)
     new_status, new_objective = optimizer.update_transition_costs(plant, current_order, next_order, status,
-                                                                  snapshot, current_material=current_coil, next_material=next_coil)
+                                                                  snapshot, current_material=current_coil, next_material=next_coil,
+                                                                  **weight_override)
     return TransitionInfo(status=new_status, costs=new_objective)
 
 

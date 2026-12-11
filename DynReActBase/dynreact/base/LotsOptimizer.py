@@ -227,7 +227,8 @@ class LotsOptimizer(Generic[P]):
 
     def update_transition_costs(self, plant: Equipment, current: Order, next: Order, status: EquipmentStatus, snapshot: Snapshot,
                                 current_material: Material | None = None, next_material: Material | None = None,
-                                orders_custom_priority: dict[str, int]|None=None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                                orders_custom_priority: dict[str, int]|None=None,
+                                *, auction_weight_tons: float | None = None) -> tuple[EquipmentStatus, ObjectiveFunction]:
         """
         Note: this is intended to forward to the cost service, the lot optimizer only needs to determine whether this
         leads to a new lot or not

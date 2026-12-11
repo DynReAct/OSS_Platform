@@ -87,6 +87,9 @@ def get_transition_cost_and_status(
         "equipment_status": equipment_status
     }
 
+    if material_params.get("auction_weight_tons") is not None:
+        payload["auction_weight_tons"] = material_params["auction_weight_tons"]
+
     if verbose > 1:
         print("Payload:")
         print(json.dumps(payload, indent=4))

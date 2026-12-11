@@ -38,6 +38,9 @@ class EquipmentTransitionStateful(EquipmentTransition):
     current_order: str | None = None
     "Previous order; null for an empty line."
 
+    auction_weight_tons: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    "Total tonnage represented by the next material in the auction."
+
     equipment_status: EquipmentStatus
     "Optimization status, typically retrieved either from a previous optimization run, or from the ...init function"
 

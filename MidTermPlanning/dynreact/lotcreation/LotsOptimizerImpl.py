@@ -524,10 +524,13 @@ class TabuSearch(LotsOptimizer):
 
     def update_transition_costs(self, plant: Equipment, current: Order, next: Order, status: EquipmentStatus, snapshot: Snapshot,
                                 current_material: Any | None = None, next_material: Any | None = None,
-                                orders_custom_priority: dict[str, int] | None = None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                                orders_custom_priority: dict[str, int] | None = None,
+                                *, auction_weight_tons: float | None = None) -> tuple[EquipmentStatus, ObjectiveFunction]:
         new_lot: bool = self._allocator.create_new_lot(plant, current, next, current_material=current_material, next_material=next_material)
+        weight_override = {"auction_weight_tons": auction_weight_tons} if auction_weight_tons is not None else {}
         return self._costs.update_transition_costs(plant, current, next, status, snapshot, new_lot, current_material=current_material,
-                                                   next_material=next_material, orders_custom_priority=orders_custom_priority)
+                                                   next_material=next_material, orders_custom_priority=orders_custom_priority,
+                                                   **weight_override)
 
     def assign_lots(self, order_plant_assignments: dict[str, int]) -> dict[int, list[Lot]]:
         return self._allocator.assign_lots(order_plant_assignments)[0]

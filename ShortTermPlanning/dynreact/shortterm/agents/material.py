@@ -301,7 +301,7 @@ class Material(Agent):
         topic = dctmsg['topic']
         equipment = dctmsg['payload']['id']
         costs = dctmsg['payload']['costs']
-
+        
         if self.assigned_equipment and self.assigned_equipment != equipment:
             if self.verbose > 1:
                 self.write_log(

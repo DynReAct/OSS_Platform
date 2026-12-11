@@ -28,13 +28,14 @@ import random
 import string
 import argparse
 from typing import Any, Generator, cast
-from datetime import datetime
+from datetime import datetime, timezone
 
 from confluent_kafka import Producer, Consumer
 from confluent_kafka.admin import AdminClient, NewTopic
 import configparser
 
 from dynreact.base.model import Site, Snapshot
+from dynreact.shortterm.agents.equipment import parse_start_time
 from dynreact.shortterm.common.functions import get_transport_times
 from dynreact.shortterm.common import VAction, sendmsgtopic, KeySearch, initialize_keysearch_from_runtime, create_callback_consumer, shared_topics
 from dynreact.shortterm.common.data.data_functions import end_auction
@@ -374,6 +375,18 @@ def create_auction(
         dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z%z")
         raise Exception(f"{dt} | ERROR: Cannot specify both nmaterials and materials")
 
+    configs = equip_configs or {}
+    configured_times = set()
+    for equipment in equipments:
+        config = configs.get(equipment, configs.get(str(equipment))) or {}
+        value = config.get("start_time")
+        if value:
+            configured_times.add(parse_start_time(value))
+    if len(configured_times) > 1:
+        raise ValueError("All equipment in an auction must share the same start time")
+    t0 = next(iter(configured_times), None) or datetime.now(timezone.utc)
+    start_time = t0.isoformat().replace("+00:00", "Z")
+
     # LOG-only lifecycle checks have no snapshot or transport dependency.
     data_setup = DataSetup(verbose=verbose, snapshot_time=snapshot) if equipments or materials else None
 
@@ -418,7 +431,7 @@ def create_auction(
         source="UX",
         dest="LOG:" + topic_gen,
         action="CREATE",
-        payload=dict(msg=f"Created Topic {act}", variables=dumped_model),
+        payload=dict(msg=f"Created Topic {act}", variables=dumped_model, start_time=start_time),
         vb=verbose
     )
     num_agents += 1
@@ -445,14 +458,9 @@ def create_auction(
         payload_data: dict[str, Any] = dict(
             id=equipment,
             snapshot=data_setup.last_snapshot,
+            start_time=start_time,
             variables=KeySearch.dump_model()
         )
-
-        equipment_config: dict[str, Any] | None = None
-        if equip_configs:
-            equipment_config = equip_configs.get(equipment, equip_configs.get(str(equipment)))
-        if equipment_config:
-            payload_data['user_start_time'] = equipment_config['start_time']
 
         equipment_target_tons = target_tons.get(equipment, target_tons.get(str(equipment)))
         if equipment_target_tons is not None:
@@ -693,7 +701,8 @@ def wait_for_callback(
 
 
 def ask_results(
-        topic: str, producer: Producer, consumer: Consumer, verbose: int, wait_answer: float = 5., max_iters: int = 10
+        topic: str, producer: Producer, consumer: Consumer, verbose: int, wait_answer: float = 5., max_iters: int = 10,
+        *, include_start_time: bool = False
 ) -> dict:
     """
     Asks the LOG of the auction to get the results of the auction.
@@ -718,6 +727,7 @@ def ask_results(
         source="UX",
         dest="LOG:" + topic,
         action="ASKRESULTS",
+        payload={"include_start_time": True} if include_start_time else None,
         request_id=request_id,
         vb=verbose
     )
@@ -935,6 +945,7 @@ def main() -> Any:
         "-st", "--start_time", dest="start_time", type=str,
         help="Start time"
     )
+    ap.add_argument("--results-json", help="Write auction results and their start time to this JSON file")
     args = vars(ap.parse_args())
 
     return execute_short_term_planning(args)
@@ -1035,6 +1046,7 @@ def execute_short_term_planning(args: dict) -> Any:
             )
 
     results = {}
+    results_json = args.get("results_json")
 
     equip_configs = {equipment: {'start_time': start_time} for equipment in equipments} if start_time else None
     consumer = None
@@ -1057,8 +1069,18 @@ def execute_short_term_planning(args: dict) -> Any:
             )
             start_auction(topic=act, consumer=consumer, producer=producer, verbose=verbose, num_agents=n_agents)
             sleep(_key_float("AUCTION_WAIT"), producer=producer, verbose=verbose)
-            results = ask_results(topic=act, producer=producer, consumer=consumer, verbose=verbose)
-            results = normalize_auction_results(results, order_scope=order_scope)
+            if results_json:
+                response = ask_results(
+                    topic=act, producer=producer, consumer=consumer, verbose=verbose, include_start_time=True
+                )
+                if not response.get("start_time") or "results" not in response:
+                    raise RuntimeError(f"No results with start time received for auction {act}")
+                results = normalize_auction_results(response["results"], order_scope=order_scope)
+                with open(results_json, "w", encoding="utf-8") as output:
+                    json.dump({"start_time": response["start_time"], "results": results}, output, indent=2)
+            else:
+                results = ask_results(topic=act, producer=producer, consumer=consumer, verbose=verbose)
+                results = normalize_auction_results(results, order_scope=order_scope)
             if verbose > 0:
                 print("---- RESULTS ----")
                 print(results)

@@ -239,6 +239,17 @@ def test_results_are_served_to_the_asker_and_the_auction_ends_once(log: Log, sen
     assert end.call_args.kwargs["topic"] == TOPIC
 
 
+def test_results_include_start_time_on_request(log: Log, sent: MagicMock) -> None:
+    log.start_time = "2026-01-01T08:00:00Z"
+    log.results = {"3": [{"id": "o1"}]}
+    log.handle_askresults_action({
+        "topic": TOPIC,
+        "source": "UX",
+        "payload": {"include_start_time": True},
+    })
+    assert sent.call_args.kwargs["payload"] == {"start_time": log.start_time, "results": log.results}
+
+
 def test_results_requested_before_completion_do_not_end_the_auction(log: Log, sent: MagicMock) -> None:
     with patch.object(log_module, "end_auction") as end:
         log.handle_askresults_action({"topic": TOPIC, "source": "UX"})

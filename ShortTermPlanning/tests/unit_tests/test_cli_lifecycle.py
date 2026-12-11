@@ -1,4 +1,5 @@
 """Jenkins lifecycle regressions: LOG-only checks must not require REST snapshots."""
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -69,6 +70,38 @@ def test_log_only_creation_has_no_snapshot_or_transport_dependency(materials):
         ("CREATE", "LOG:dynGEN"), ("WRITE", f"LOG:{topic}")]
 
 
+def test_conflicting_start_times_are_rejected_before_launch():
+    configs = {
+        "7": {"start_time": "2026-01-01T08:00:00Z"},
+        "8": {"start_time": "2026-01-01T09:00:00Z"},
+    }
+    admin = MagicMock()
+    with pytest.raises(ValueError, match="must share the same start time"):
+        planning.create_auction(["7", "8"], MagicMock(), 0, equip_configs=configs, admin_client=admin)
+    admin.create_topics.assert_not_called()
+
+
+def test_cli_exports_results_with_auction_start_time(tmp_path):
+    output = tmp_path / "auction.json"
+    args = cli_args(0, ["7"])
+    args["results_json"] = str(output)
+    response = {"start_time": "2026-01-01T08:00:00Z", "results": {"7": [{"id": "o1"}]}}
+    with (patch.object(planning, "initialize_keysearch_from_runtime"),
+          patch.object(planning, "Producer"),
+          patch.object(planning, "sleep"),
+          patch.object(planning, "create_callback_consumer"),
+          patch.object(planning, "create_auction", return_value=("dynAuction", 2)),
+          patch.object(planning, "_equipment_order_scope", return_value={"7": {"o1"}}),
+          patch.object(planning, "start_auction"),
+          patch.object(planning, "ask_results", return_value=response) as ask,
+          patch.object(planning, "end_auction"),
+          patch.object(planning, "clean_agents")):
+        assert planning.execute_short_term_planning(args) == response["results"]
+
+    assert ask.call_args.kwargs["include_start_time"] is True
+    assert json.loads(output.read_text(encoding="utf-8")) == response
+
+
 def test_snapshot_error_in_real_auction_is_reported_and_cleans_the_lifecycle():
     """REST is still required for production auctions; a 500 must not become success."""
     with (patch.object(planning, "initialize_keysearch_from_runtime"),
@@ -110,6 +143,8 @@ def test_real_creation_still_loads_snapshot_and_transport_for_selected_materials
     transport.assert_called_once()
     equipment = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "EQUIPMENT:dynGEN")
     assert equipment["payload"]["snapshot"] == "requested-snapshot"
+    log = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "LOG:dynGEN")
+    assert equipment["payload"]["start_time"] == log["payload"]["start_time"]
     material = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "MATERIAL:dynGEN")
     sent_params = material["payload"]["params"]
     assert sent_params["order"]["target_weight"] == 150.0

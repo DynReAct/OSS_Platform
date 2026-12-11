@@ -1190,7 +1190,6 @@ def update_equipment_inputs(selected_equipments: Any) -> Any:
             dcc.Input(
                 id={'type': 'equip-date', 'index': equip},
                 type="datetime-local",
-                value=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M"),
                 style={"margin-right": "20px"}
             ),
             html.Hr()

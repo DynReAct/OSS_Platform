@@ -188,7 +188,7 @@ class Log(Agent):
        https://google.github.io/styleguide/pyguide.html
     """
 
-    def __init__(self, topic: str, agent: str, log_file: str, manager: Any=True) -> None:
+    def __init__(self, topic: str, agent: str, log_file: str, manager: Any=True, start_time: str | None = None) -> None:
         super().__init__(topic=topic, agent=agent)
         """
         Constructor function for the Log Class
@@ -209,6 +209,7 @@ class Log(Agent):
         # To handle the start of the auction
         self.present_agents = set()
         self.auction_start = False
+        self.start_time = start_time
         self.total_num_agents = None
         self.expected_equipments = set()
         self.finished_equipments = set()
@@ -460,6 +461,9 @@ class Log(Agent):
                 "variables": KeySearch.dump_model(include_env=False)
             }
 
+            if payload.get("start_time") is not None:
+                init_kwargs["start_time"] = payload["start_time"]
+
             self.enqueue_replica(
                 name=topic,
                 agent="log",
@@ -709,6 +713,9 @@ class Log(Agent):
         """
         topic = dctmsg['topic']
         sender = dctmsg['source']
+        payload = self.results
+        if (dctmsg.get("payload") or {}).get("include_start_time"):
+            payload = {"start_time": self.start_time, "results": self.results}
         sendmsgtopic(
             producer=self.producer,
             tsend=self.topic_callback,
@@ -717,7 +724,7 @@ class Log(Agent):
             dest=sender,
             action="RESULTS",
             request_id=dctmsg.get("request_id"),
-            payload=self.results,
+            payload=payload,
             vb=self.verbose
         )
         if self.verbose > 1:

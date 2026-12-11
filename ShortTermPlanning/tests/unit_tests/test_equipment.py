@@ -115,6 +115,7 @@ def test_start_invites_every_material_of_the_auction_to_bid(equipment: Equipment
     assert kwargs["action"] == "BID" and kwargs["dest"] == f"MATERIAL:{TOPIC}:.*"
     assert kwargs["payload"]["id"] == AGENT and kwargs["payload"]["previous_price"] == 4.0
     assert kwargs["payload"]["start_time"] == "2026-01-01T08:00:00Z"
+    assert kwargs["payload"]["auction_start_time"] == "2026-01-01T08:00:00Z"
     assert equipment.last_bid_time is not None and equipment.iter_post_bid == 0
 
 

@@ -169,8 +169,8 @@ class Equipment(Agent):
         self.bid_to_confirm = dict()
         self.previous_price = None
 
-        parsed_start_time = parse_start_time(start_time)
-        self.start_time = parsed_start_time if parsed_start_time is not None else datetime.now(timezone.utc)
+        self.auction_start_time = parse_start_time(start_time)
+        self.start_time = self.auction_start_time
 
         self.current_order_length = current_order_length
         self.target_tons = _coerce_float(target_tons, DEFAULT_TARGET_TONS)
@@ -301,11 +301,10 @@ class Equipment(Agent):
 
             KeySearch.assign_values(new_values=variables)
 
-            user_start_time = payload.get('user_start_time', None)
             equipment = payload.get('id', 0)
             snapshot = payload['snapshot']
             operation_speed = payload.get('operation_speed', 0)
-            start_time = user_start_time if user_start_time is not None else payload.get('start_time')
+            start_time = payload.get('start_time', payload.get('user_start_time'))
             target_tons = payload.get('target_tons', DEFAULT_TARGET_TONS)
 
             agent = f"EQUIPMENT:{topic}:{equipment}:0"
@@ -349,10 +348,13 @@ class Equipment(Agent):
         topic = dctmsg['topic']
         payload = dctmsg['payload']
         previous_price = payload.get('price')
+        if self.auction_start_time is None or self.start_time is None:
+            raise ValueError(f"Missing auction start_time for {self.agent}")
         bid_payload = dict(
             id=self.agent,
             status=self.status,
-            start_time=self.start_time.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            start_time=self.start_time.isoformat().replace("+00:00", "Z"),
+            auction_start_time=self.auction_start_time.isoformat().replace("+00:00", "Z"),
             previous_price=previous_price,
         )
 
@@ -404,7 +406,7 @@ class Equipment(Agent):
             return 'CONTINUE'
 
         profit = bidding_price - prod_cost
-        is_tardy = arrival_time is not None and arrival_time > self.start_time
+        is_tardy = arrival_time is not None and self.start_time is not None and arrival_time > self.start_time
         bid = dict(
             material=payload['id'],
             profit=profit,

@@ -158,6 +158,23 @@ def test_counterbid_reports_arrival_and_lateness(sent: MagicMock) -> None:
     assert "arrival_time" in payload
 
 
+def test_arrival_uses_auction_start_across_rounds(sent: MagicMock) -> None:
+    material = _make(params={**PARAMS, "current_equipment": 1}, transport_times={"1": {"3": 3600}})
+    message = _bid(start_time="2026-01-01T08:30:00Z")
+    message["payload"]["auction_start_time"] = "2026-01-01T08:00:00Z"
+    message["payload"]["status"] = {**message["payload"]["status"], "snapshot_id": "2025-01-01T00:00:00Z"}
+
+    material.handle_bid_action(message)
+    first_bid = sent.call_args.kwargs["payload"]
+    message["payload"]["start_time"] = "2026-01-01T09:30:00Z"
+    material.handle_bid_action(message)
+    next_bid = sent.call_args.kwargs["payload"]
+
+    assert first_bid["arrival_time"] == next_bid["arrival_time"] == "2026-01-01T09:00:00Z"
+    assert first_bid["lateness_seconds"] == 1800
+    assert next_bid["lateness_seconds"] == 0
+
+
 # ---------------------------------------------------------------- ASKCONFIRM
 
 def _askconfirm(equipment: str = EQUIPMENT_ID) -> dict:

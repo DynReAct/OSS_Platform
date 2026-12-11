@@ -152,6 +152,7 @@ def main() -> None:
     # Required string arguments
     parser_log_replica.add_argument("-t", "--topic", type=str, required=True, help="Topic name")
     parser_log_replica.add_argument("-a", "--agent-name", type=str, required=True, help="Agent name")
+    parser_log_replica.add_argument("--start_time", help="Shared auction start time")
     parser_log_replica.add_argument("-l", "--log-file", type=str, required=True, help="Path to the log file")
     parser_log_replica.add_argument("-v", "--variables", type=str, required=True, help="Dynamic values from the KeySearch dump model")
 
@@ -224,6 +225,7 @@ def main() -> None:
                 topic=args.topic,
                 agent=args.agent_name,
                 log_file=args.log_file,
+                start_time=args.start_time,
                 manager=False
             )
 

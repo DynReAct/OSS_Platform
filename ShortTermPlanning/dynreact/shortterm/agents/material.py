@@ -214,7 +214,8 @@ class Material(Agent):
         equipment_id = payload['id']
         equipment_status = payload['status']
         previous_price = payload.get('previous_price')
-        auction_start_time = _parse_utc_datetime(payload.get('start_time'))
+        auction_start_time = _parse_utc_datetime(payload.get('auction_start_time'))
+        round_start_time = _parse_utc_datetime(payload.get('start_time'))
         destination = str(equipment_id.split(":")[2])
         origin = _resolve_material_origin(self.params, destination)
         print(f"Origin: {origin} Destination: {destination}")
@@ -242,16 +243,17 @@ class Material(Agent):
                         "991ca971-7227-4f88-8236-cd7a633faeca"
                     )
                 return 'CONTINUE'
-            material_start_time = datetime.now(timezone.utc) + timedelta(seconds=transfer_seconds)
-            if auction_start_time is not None and material_start_time > auction_start_time and self.verbose > 1:
+            available_time = auction_start_time or datetime.now(timezone.utc)
+            material_start_time = available_time + timedelta(seconds=transfer_seconds)
+            if round_start_time is not None and material_start_time > round_start_time and self.verbose > 1:
                 self.write_log(
                     f"Offer from {equipment_id} arrives after equipment start "
-                    f"({material_start_time.isoformat()} > {auction_start_time.isoformat()}). "
+                    f"({material_start_time.isoformat()} > {round_start_time.isoformat()}). "
                     "Sending the bid anyway so the equipment can rank time and cost trade-offs.",
                     "4a2e5658-3f55-4f2d-9b47-7737cc4f9517"
                 )
-        if auction_start_time is not None and material_start_time is not None:
-            lateness_seconds = max((material_start_time - auction_start_time).total_seconds(), 0.0)
+        if round_start_time is not None and material_start_time is not None:
+            lateness_seconds = max((material_start_time - round_start_time).total_seconds(), 0.0)
 
         bidding_price = self.calculate_bidding_price(material_params=self.params, equipment_status=equipment_status, previous_price=previous_price)
         if bidding_price is not None: #TODO: reindent when de-comment
@@ -263,7 +265,7 @@ class Material(Agent):
                 lateness_seconds=lateness_seconds,
             )
             if material_start_time is not None:
-                counterbid_payload['arrival_time'] = material_start_time.strftime('%Y-%m-%dT%H:%M:%SZ')
+                counterbid_payload['arrival_time'] = material_start_time.isoformat().replace("+00:00", "Z")
             sendmsgtopic(
                 producer=self.producer,
                 tsend=topic,

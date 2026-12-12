@@ -28,7 +28,11 @@ DEFAULT_TARGET_TONS = 150000.0
 def _energy_setting(key: str, default: Any) -> Any:
     """Read an energy setting from the STP context; ``default`` when no context is loaded."""
     try:
-        value = KeySearch.search_for_value(key, default)
+        value = KeySearch.search_for_value(key, None)
+        if value is None:
+            # search_for_value flattens the context, so a dict-valued field (EQUIPMENT_TPH) is only reachable
+            # through its leaves; read the top-level field directly.
+            value = getattr(KeySearch._global_config, key, None)
     except RuntimeError:
         return default
     return default if value in (None, "") else value

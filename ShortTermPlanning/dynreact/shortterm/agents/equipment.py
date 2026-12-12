@@ -25,6 +25,36 @@ from dynreact.shortterm.common.handler import DockerManager
 DEFAULT_TARGET_TONS = 150000.0
 
 
+def _energy_setting(key: str, default: Any) -> Any:
+    """Read an energy setting from the STP context; ``default`` when no context is loaded."""
+    try:
+        value = KeySearch.search_for_value(key, default)
+    except RuntimeError:
+        return default
+    return default if value in (None, "") else value
+
+
+def energy_price_average(profile: list[dict] | None, start: datetime, end: datetime) -> float | None:
+    """
+    Time-weighted average of a piecewise-constant price profile over ``[start, end)``.
+
+    :param list profile: Items ``{"from": ISO-8601 time, "price": float}``; each price holds until the next item.
+    :return: Average price, or ``None`` when the profile is empty or does not cover ``start``.
+    """
+    if not profile or end <= start:
+        return None
+    points = sorted((parse_start_time(p["from"]), float(p["price"])) for p in profile)
+    if start < points[0][0]:
+        return None
+    total = 0.0
+    for k, (t, price) in enumerate(points):
+        t_next = points[k + 1][0] if k + 1 < len(points) else end
+        lo, hi = max(start, t), min(end, t_next)
+        if hi > lo:
+            total += price * (hi - lo).total_seconds()
+    return total / (end - start).total_seconds()
+
+
 def _coerce_float(value: object, default: float = 0.0) -> float:
     """
     Convert a numeric payload value to ``float``.
@@ -246,8 +276,12 @@ class Equipment(Agent):
         self.last_bid_time = None
         self.bid_to_confirm = dict()
 
-        if self.start_time is not None and self.current_order_length is not None and self.operation_speed and self.operation_speed > 0:
+        if self.start_time is not None and self.current_order_length and self.operation_speed and self.operation_speed > 0:
             self.start_time += timedelta(seconds=self.current_order_length / self.operation_speed)
+        elif self.start_time is not None and assigned_tons > 0 and self.throughput_tph():
+            # Order length unknown (create_auction sends no coil lengths): advance with the tonnage and the
+            # equipment throughput from EQUIPMENT_TPH, so later rounds bid against the real free time.
+            self.start_time += timedelta(hours=assigned_tons / self.throughput_tph())
 
         self.current_order_length = None
         sendmsgtopic(
@@ -405,7 +439,7 @@ class Equipment(Agent):
                 )
             return 'CONTINUE'
 
-        profit = bidding_price - prod_cost
+        profit = bidding_price - prod_cost - self.energy_cost(material_params, payload.get('order_length'))
         is_tardy = arrival_time is not None and self.start_time is not None and arrival_time > self.start_time
         bid = dict(
             material=payload['id'],
@@ -436,6 +470,37 @@ class Equipment(Agent):
             )
 
         return 'CONTINUE'
+
+    def throughput_tph(self) -> float | None:
+        """Throughput (t/h) of this equipment from EQUIPMENT_TPH in the STP context, or ``None``."""
+        table = _energy_setting("EQUIPMENT_TPH", None)
+        if not isinstance(table, dict):
+            return None
+        value = _coerce_optional_float(table.get(self.logical_equipment_id()))
+        return value if value and value > 0 else None
+
+    def energy_cost(self, material_params: dict, order_length: float | None) -> float:
+        """
+        Weighted energy cost of processing the material from this equipment's current start time
+        (ENERGY_PRICE_WEIGHT x kWh x average price of ENERGY_PRICE_PROFILE over the processing window).
+        Returns 0 when the weight is 0 (default), so the bid ranking is unchanged.
+        """
+        weight = _coerce_float(_energy_setting("ENERGY_PRICE_WEIGHT", 0.0), 0.0)
+        if weight <= 0 or self.start_time is None:
+            return 0.0
+        tons = material_weight_tons(material_params)
+        length = _coerce_optional_float(order_length)
+        if length and self.operation_speed and self.operation_speed > 0:
+            duration_s = length / self.operation_speed
+        elif self.throughput_tph():
+            duration_s = 3600.0 * tons / self.throughput_tph()
+        else:
+            duration_s = 3600.0 * tons / _coerce_float(_energy_setting("ENERGY_DEFAULT_TPH", 90.0), 90.0)
+        avg = energy_price_average(_energy_setting("ENERGY_PRICE_PROFILE", None), self.start_time,
+                                   self.start_time + timedelta(seconds=duration_s))
+        if avg is None:
+            return 0.0
+        return weight * _coerce_float(_energy_setting("ENERGY_KWH_PER_T", 1.0), 1.0) * tons * avg
 
     def handle_askconfirm_action(self, dctmsg: dict) -> str:
         """

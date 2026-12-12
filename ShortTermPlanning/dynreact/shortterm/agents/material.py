@@ -255,7 +255,8 @@ class Material(Agent):
         if round_start_time is not None and material_start_time is not None:
             lateness_seconds = max((material_start_time - round_start_time).total_seconds(), 0.0)
 
-        bidding_price = self.calculate_bidding_price(material_params=self.params, equipment_status=equipment_status, previous_price=previous_price)
+        bidding_price = self.calculate_bidding_price(material_params=self.params, equipment_status=equipment_status, previous_price=previous_price,
+                                                     reference_time=round_start_time or auction_start_time)
         if bidding_price is not None: #TODO: reindent when de-comment
             counterbid_payload = dict(
                 id=self.agent,
@@ -263,6 +264,7 @@ class Material(Agent):
                 price=bidding_price,
                 transfer_seconds=transfer_seconds,
                 lateness_seconds=lateness_seconds,
+                order_length=self.calculate_order_length(),
             )
             if material_start_time is not None:
                 counterbid_payload['arrival_time'] = material_start_time.isoformat().replace("+00:00", "Z")
@@ -377,7 +379,8 @@ class Material(Agent):
     #                            previous_price: float | None, auction_start_time: datetime) -> float | None:
 
     @staticmethod
-    def calculate_bidding_price(material_params: dict, equipment_status: dict, previous_price: float | None) -> float | None:
+    def calculate_bidding_price(material_params: dict, equipment_status: dict, previous_price: float | None,
+                                reference_time: datetime | None = None) -> float | None:
 
         """
         Calculates the bidding price that the MATERIAL would pay to be processed in the EQUIPMENT with the given status.
@@ -416,6 +419,18 @@ class Material(Agent):
 
         #bidding_price = a / b
         bidding_price = 150 / (delivery_date - base_date).days
+
+        # Optional urgency premium (URGENCY_PRICE_WEIGHT in the STP context, 0 = previous behaviour): it grows as the
+        # slack to the due date from the auction start shrinks, scaled by the order weight, so that orders close to
+        # (or past) their due date can outbid cheaper transitions.
+        try:
+            urgency_weight = float(KeySearch.search_for_value("URGENCY_PRICE_WEIGHT", 0.0) or 0.0)
+        except RuntimeError:  # no STP context loaded (e.g. unit tests calling this static method)
+            urgency_weight = 0.0
+        if reference_time is not None and urgency_weight > 0:
+            slack_days = (delivery_date - reference_time).total_seconds() / 86400.0
+            weight = float(material_params.get("auction_weight_tons") or material_params['order'].get("actual_weight") or 1.0)
+            bidding_price += urgency_weight * weight / (1.0 + max(slack_days, 0.0))
 
         # For now, the bidding price is simply increased by the previous bidding price
         if previous_price is not None:

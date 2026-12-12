@@ -462,6 +462,12 @@ def create_auction(
             variables=KeySearch.dump_model()
         )
 
+        # Throughput of the equipment, so the equipment agent can advance its start time after
+        # each assigned order (EquipmentAgent.move_to_next_round already does it when operation_speed > 0).
+        equipment_config = configs.get(equipment, configs.get(str(equipment))) or {}
+        if equipment_config.get("operation_speed") is not None:
+            payload_data['operation_speed'] = float(equipment_config["operation_speed"])
+
         equipment_target_tons = target_tons.get(equipment, target_tons.get(str(equipment)))
         if equipment_target_tons is not None:
             payload_data['target_tons'] = equipment_target_tons

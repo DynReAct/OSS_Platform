@@ -18,7 +18,7 @@ def cli_args(general_agents, equipments):
     return dict(verbose=0, runningWait="0", cloningWait="0", auctionWait="0",
                 exitWait="0", counterbidWait="0", smallWait="0",
                 rungagents=general_agents, equipments=equipments,
-                snapshot="2025-01-18T08:00:00Z", nmaterials=0, start_time=None, preserve_assigned=False)
+                snapshot="2025-01-18T08:00:00Z", nmaterials=0, start_time=None)
 
 
 def test_empty_order_scope_never_loads_a_snapshot():
@@ -38,13 +38,14 @@ def test_jenkins_startup_scenarios_succeed_when_rest_is_unavailable(general_agen
           patch.object(planning, "run_general_agents", return_value=handlers) as launch,
           patch.object(planning, "sleep"),
           patch.object(planning, "create_callback_consumer") as reader,
-          patch.object(planning, "create_auction", return_value=("DYN_TEST", 0)),
+          patch.object(planning, "create_auction", return_value=("DYN_TEST", 0)) as create,
           patch.object(planning, "DataSetup", side_effect=HTTPError("HTTP 500")) as data,
           patch.object(planning, "start_auction") as start,
           patch.object(planning, "end_auction") as end,
           patch.object(planning, "clean_agents") as clean):
         assert planning.execute_short_term_planning(cli_args(general_agents, [])) == {}
     launch.assert_called_once()
+    assert create.call_args.kwargs["preserve_assigned"] is False
     data.assert_not_called()
     start.assert_not_called()
     reader.return_value.close.assert_called_once()
@@ -92,16 +93,18 @@ def test_equipment_availability_is_independent_of_the_auction_start():
     ]
 
 
-def test_cli_exports_results_with_auction_start_time(tmp_path):
+@pytest.mark.parametrize("preserve_assigned", [False, True])
+def test_cli_exports_results_with_auction_start_time(tmp_path, preserve_assigned):
     output = tmp_path / "auction.json"
     args = cli_args(0, ["7"])
     args["results_json"] = str(output)
+    args["preserve_assigned"] = preserve_assigned
     response = {"start_time": "2026-01-01T08:00:00Z", "results": {"7": [{"id": "o1"}]}}
     with (patch.object(planning, "initialize_keysearch_from_runtime"),
           patch.object(planning, "Producer"),
           patch.object(planning, "sleep"),
           patch.object(planning, "create_callback_consumer"),
-          patch.object(planning, "create_auction", return_value=("dynAuction", 2)),
+          patch.object(planning, "create_auction", return_value=("dynAuction", 2)) as create,
           patch.object(planning, "_equipment_order_scope", return_value={"7": {"o1"}}),
           patch.object(planning, "start_auction"),
           patch.object(planning, "ask_results", return_value=response) as ask,
@@ -109,6 +112,7 @@ def test_cli_exports_results_with_auction_start_time(tmp_path):
           patch.object(planning, "clean_agents")):
         assert planning.execute_short_term_planning(args) == response["results"]
 
+    assert create.call_args.kwargs["preserve_assigned"] is preserve_assigned
     assert ask.call_args.kwargs["include_start_time"] is True
     assert json.loads(output.read_text(encoding="utf-8")) == response
 

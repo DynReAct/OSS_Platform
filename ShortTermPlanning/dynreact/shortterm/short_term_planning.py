@@ -996,7 +996,7 @@ def execute_short_term_planning(args: dict) -> Any:
     snapshot = args["snapshot"]
     nmaterials = args["nmaterials"]
     start_time = args["start_time"]
-    preserve_assigned = args["preserve_assigned"]
+    preserve_assigned = args.get("preserve_assigned", False)
 
     time_delay = TimeDelay(AUCTION_WAIT=auction_wait, COUNTERBID_WAIT=counterbid_wait,
                            EXIT_WAIT=exit_wait, CLONING_WAIT=cloning_wait, RUNNING_WAIT=running_wait, SMALL_WAIT=small_wait)

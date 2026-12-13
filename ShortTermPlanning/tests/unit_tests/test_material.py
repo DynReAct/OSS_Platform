@@ -10,7 +10,9 @@ The auction protocol these tests protect:
 * A material is assigned to at most one equipment. Once committed, it rejects every other
   equipment with ``ASSIGNED`` and its agent loop ends only on the first confirmation.
 * Only the parent (manager) material may clone replicas.
+* With ``preserve_assigned``, a material assigned to one of those equipments declines the others.
 """
+import shlex
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -22,6 +24,7 @@ from dynreact.shortterm.agents.material import (
     Material, _parse_utc_datetime, _resolve_material_origin, _transfer_seconds,
 )
 from dynreact.shortterm.common import KeySearch
+from dynreact.shortterm.common.handler import dict_to_cli_params
 
 TOPIC = "dynTEST"
 EQUIPMENT_ID = f"EQUIPMENT:{TOPIC}:3:1"
@@ -158,6 +161,22 @@ def test_counterbid_reports_arrival_and_lateness(sent: MagicMock) -> None:
     assert "arrival_time" in payload
 
 
+@pytest.mark.parametrize("preserve, owner, expected", [
+    ([10, 11], 11, "DECLINE"),       # assigned to the other target equipment
+    ([10, 11], 10, "COUNTERBID"),    # assigned to the bidding equipment
+    ([10, 11], 9, "COUNTERBID"),     # assigned to an equipment out of the auction
+    ([10, 11], None, "COUNTERBID"),  # not assigned
+    ([], 11, "COUNTERBID"),          # option disabled
+])
+def test_preserve_assigned_keeps_the_material_in_its_equipment(sent: MagicMock, preserve: list, owner: int | None,
+                                                               expected: str) -> None:
+    params = {"order": {"allowed_equipment": [9, 10, 11], "due_date": "2023-12-31T23:59:59"}, "current_equipment": owner}
+    material = _make(params=params, preserve_assigned=preserve)
+    equipment = f"EQUIPMENT:{TOPIC}:10:1"
+    assert material.handle_bid_action(_bid(id=equipment, status={"targets": {"equipment": 10}})) == "CONTINUE"
+    assert _actions(sent) == [expected] and sent.call_args.kwargs["dest"] == equipment
+
+
 def test_arrival_uses_auction_start_across_rounds(sent: MagicMock) -> None:
     material = _make(params={**PARAMS, "current_equipment": 1}, transport_times={"1": {"3": 3600}})
     message = _bid(start_time="2026-01-01T08:30:00Z")
@@ -210,9 +229,10 @@ def test_repeated_confirmation_of_the_same_equipment_is_idempotent(material: Mat
 
 # ---------------------------------------------------------------- CREATE
 
-def _create_message() -> dict:
+def _create_message(**extra: Any) -> dict:
     return {"topic": "dynAUCTION", "payload": {
         "id": "42", "params": PARAMS, "transport_times": {"1": {"2": 60}}, "coil_lengths": [3.0], "variables": {},
+        **extra,
     }}
 
 
@@ -226,6 +246,14 @@ def test_create_launches_one_replica_container_for_the_auction(material: Materia
     assert kwargs["name"] == "dynAUCTION_42" and kwargs["agent"] == "material" and kwargs["mode"] == "replica"
     assert kwargs["params"]["topic"] == "dynAUCTION" and kwargs["params"]["agent"] == "MATERIAL:dynAUCTION:42"
     assert kwargs["params"]["coil_lengths"] == [3.0]
+    assert "preserve_assigned" not in kwargs["params"]
+
+
+def test_create_passes_preserve_assigned_to_the_replica(material: Material) -> None:
+    material.handler = MagicMock()
+    with patch.object(KeySearch, "assign_values"), patch.object(KeySearch, "dump_model", return_value={}):
+        material.handle_create_action(_create_message(preserve_assigned=["10", "11"]))
+    assert material.handler.launch_container.call_args.kwargs["params"]["preserve_assigned"] == ["10", "11"]
 
 
 def test_replicas_cannot_create_replicas() -> None:
@@ -233,3 +261,14 @@ def test_replicas_cannot_create_replicas() -> None:
     assert replica.handler is None
     with pytest.raises(Exception, match="Replicas can't create new instances"):
         replica.handle_create_action(_create_message())
+
+
+def test_replica_command_line_carries_preserve_assigned() -> None:
+    from dynreact.shortterm.agents import __main__ as agents_main
+    params = {"topic": "dynAUCTION", "agent": "MATERIAL:dynAUCTION:42", "params": PARAMS, "variables": {},
+              "preserve_assigned": ["10", "11"]}
+    argv = ["agents", "material", "replica", *shlex.split(dict_to_cli_params(params))]
+    with patch("sys.argv", argv), patch.object(agents_main, "Material") as material_cls, \
+            patch.object(agents_main, "ShortTermTargets"), patch.object(agents_main, "KeySearch"):
+        agents_main.main()
+    assert material_cls.call_args.kwargs["preserve_assigned"] == ["10", "11"]

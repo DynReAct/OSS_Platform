@@ -349,7 +349,8 @@ def create_auction(
         materials: list[str] | None = None, admin_client: AdminClient | None = None,
         equip_configs: dict[str, dict[str, Any]] | None = None,
         target_tons: dict[str, int | float | str] | None = None,
-        material_weights: dict[str, float] | None = None) -> tuple[str, int]:
+        material_weights: dict[str, float] | None = None,
+        preserve_assigned: bool = False) -> tuple[str, int]:
     """
     Creates an auction by instructing the master LOG, EQUIPMENTS and MATERIAL to clone themselves to follow a new topic
 
@@ -363,6 +364,7 @@ def create_auction(
     :param list materials: Selected materials to generate the auction, can't be used along nmaterials
     :param dict material_weights: Optional local tonnage by representative material ID.
     :param dict target_tons: Optional target tonnage by equipment id. Missing values default in the equipment agent.
+    :param bool preserve_assigned: If True, materials assigned to one of the equipments only bid to that equipment.
 
     :return: Topic name of the auction and number of agents
     :rtype: tuple(str,int)
@@ -534,6 +536,15 @@ def create_auction(
     # Clone the master MATERIAL for each material ID
     for material in all_materials:
         assert data_setup is not None
+        payload_data: dict[str, Any] = dict(
+            id=str(material),
+            params=scoped_material_params[material] if material in scoped_material_params
+            else data_setup.get_material_params(material),
+            transport_times=transport_times,
+            variables=KeySearch.dump_model()
+        )
+        if preserve_assigned:
+            payload_data['preserve_assigned'] = [str(e) for e in equipments]
         sendmsgtopic(
             producer=producer,
             tsend=topic_gen,
@@ -541,13 +552,7 @@ def create_auction(
             source="UX",
             dest="MATERIAL:" + topic_gen,
             action="CREATE",
-            payload=dict(
-                id=str(material),
-                params=scoped_material_params[material] if material in scoped_material_params
-                else data_setup.get_material_params(material),
-                transport_times=transport_times,
-                variables=KeySearch.dump_model()
-            ),
+            payload=payload_data,
             vb=verbose
         )
         num_agents += 1
@@ -899,6 +904,7 @@ def main() -> Any:
     :param str exitWait: Number of seconds to wait for the agents to exit.
     :param str equipments: One or more equipment IDs (e.g., '08')
     :param int nmaterials: Maximum number of materials cloned for each equipment (default is to clone all materials)
+    :param bool preserve_assigned: Materials assigned to one of the equipments only bid to that equipment
     """
     # Extract the command line arguments
     ap = argparse.ArgumentParser()
@@ -951,6 +957,10 @@ def main() -> Any:
         "-st", "--start_time", dest="start_time", type=str,
         help="Start time"
     )
+    ap.add_argument(
+        "-pa", "--preserve_assigned", dest="preserve_assigned", action="store_true",
+        help="Materials assigned to one of the equipments only bid to that equipment"
+    )
     ap.add_argument("--results-json", help="Write auction results and their start time to this JSON file")
     args = vars(ap.parse_args())
 
@@ -979,6 +989,7 @@ def execute_short_term_planning(args: dict) -> Any:
     snapshot = args["snapshot"]
     nmaterials = args["nmaterials"]
     start_time = args["start_time"]
+    preserve_assigned = args["preserve_assigned"]
 
     time_delay = TimeDelay(AUCTION_WAIT=auction_wait, COUNTERBID_WAIT=counterbid_wait,
                            EXIT_WAIT=exit_wait, CLONING_WAIT=cloning_wait, RUNNING_WAIT=running_wait, SMALL_WAIT=small_wait)
@@ -1060,7 +1071,8 @@ def execute_short_term_planning(args: dict) -> Any:
         consumer = create_callback_consumer(ip, _key_str("TOPIC_CALLBACK"))
         act, n_agents = create_auction(
             equipments=equipments, producer=producer, verbose=verbose,
-            nmaterials=nmaterials, snapshot=snapshot, equip_configs=equip_configs
+            nmaterials=nmaterials, snapshot=snapshot, equip_configs=equip_configs,
+            preserve_assigned=preserve_assigned
         )
 
         print(f"Creating auction for topic {act}")

@@ -202,6 +202,7 @@ def main() -> None:
     parser_material_replica.add_argument("-v", "--variables", type=str, required=True, help="Dynamic values from the KeySearch dump model")
     parser_material_replica.add_argument("--tt", "--transport_times", type=str, dest="transport_times", help="Transport times for each equipment")
     parser_material_replica.add_argument("--cl", "--coil_lengths", type=str, dest="coil_lengths", help="List of coil lengths")
+    parser_material_replica.add_argument("--pa", "--preserve_assigned", type=str, nargs="*", default=[], dest="preserve_assigned", help="Target equipment ids whose assigned materials only bid to their own equipment")
 
     # ------------------------
 
@@ -263,6 +264,7 @@ def main() -> None:
                 params=json.loads(args.params),
                 transport_times=json.loads(args.transport_times) if args.transport_times else None,
                 coil_lengths=json.loads(args.coil_lengths) if args.coil_lengths else None,
+                preserve_assigned=args.preserve_assigned,
                 manager=False
             )
     else:

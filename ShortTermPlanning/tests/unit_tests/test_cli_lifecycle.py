@@ -18,7 +18,7 @@ def cli_args(general_agents, equipments):
     return dict(verbose=0, runningWait="0", cloningWait="0", auctionWait="0",
                 exitWait="0", counterbidWait="0", smallWait="0",
                 rungagents=general_agents, equipments=equipments,
-                snapshot="2025-01-18T08:00:00Z", nmaterials=0, start_time=None)
+                snapshot="2025-01-18T08:00:00Z", nmaterials=0, start_time=None, preserve_assigned=False)
 
 
 def test_empty_order_scope_never_loads_a_snapshot():
@@ -186,3 +186,16 @@ def test_result_normalization_preserves_distinct_materials_from_same_order():
     second = {"id": "O", "auction_material_id": "a2", "round": 2}
     latest = {**first, "round": 3}
     assert planning.normalize_auction_results({"1": [first, second, latest]}) == {"1": [latest, second]}
+
+
+@pytest.mark.parametrize("preserve_assigned", [False, True])
+def test_material_creation_carries_preserve_assigned_only_when_enabled(preserve_assigned):
+    with (patch.object(planning, "DataSetup") as data,
+          patch.object(planning, "get_transport_times", return_value={}),
+          patch.object(planning, "topic_exist", return_value=False),
+          patch.object(planning, "sendmsgtopic") as sent):
+        data.return_value.get_material_params.return_value = {"id": "MAT-1"}
+        planning.create_auction([10, "11"], MagicMock(), 0, act="REAL", materials=["MAT-1"],
+                                admin_client=MagicMock(), preserve_assigned=preserve_assigned)
+    material = next(call.kwargs for call in sent.call_args_list if call.kwargs["dest"] == "MATERIAL:dynGEN")
+    assert material["payload"].get("preserve_assigned") == (["10", "11"] if preserve_assigned else None)

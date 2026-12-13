@@ -94,11 +94,13 @@ class Material(Agent):
         params   (dict): parameters relevant to the configuration of the agent.
         transport_times (dict): Nested dictionary with the transport times for each equipment expressed in seconds (origin, (destination, time)).
         coil_lengths (list): List with the coil lengths for each equipment expressed in meters.
+        preserve_assigned (list): Target equipment ids whose assigned materials only bid to their own equipment.
     """
     def __init__(
             self, topic: str, agent: str, params: dict,
             transport_times: dict[str, dict[str, int]] | None = None,
             coil_lengths: list[float] | float | None = None,
+            preserve_assigned: list[str] | None = None,
             manager: bool = True
     ) -> None:
 
@@ -111,6 +113,7 @@ class Material(Agent):
         :param dict params: Parameters relevant to the configuration of the agent.
         :param dict transport_times: Nested dictionary with the transport times for each equipment expressed in seconds (origin, (destination, time)).
         :param list coil_lengths: List with the coil lengths for each equipment expressed in meters.
+        :param list preserve_assigned: Target equipment ids whose assigned materials only bid to their own equipment.
         :param str manager: Is this instance a base.
         """
 
@@ -126,6 +129,7 @@ class Material(Agent):
         self.assigned_equipment = ""
         self.params = params
         self.transport_times = transport_times if transport_times is not None else {}
+        self.preserve_assigned = [str(e) for e in preserve_assigned or []]
         if coil_lengths is None:
             self.coil_lengths = [0.0]
         elif isinstance(coil_lengths, (int, float)):
@@ -181,6 +185,8 @@ class Material(Agent):
                 "coil_lengths": coil_lengths,
                 "variables": KeySearch.dump_model(include_env=False)
             }
+            if "preserve_assigned" in payload:
+                init_kwargs["preserve_assigned"] = payload["preserve_assigned"]
 
             self.enqueue_replica(
                 name=f"{topic}_{material}",
@@ -228,6 +234,25 @@ class Material(Agent):
                     "e9fcb243-2a64-440a-946f-dfd1cb753d59"
                 )
             self._notify_already_assigned(equipment_id)
+            return 'CONTINUE'
+
+        if origin != destination and origin in self.preserve_assigned:
+            sendmsgtopic(
+                producer=self.producer,
+                tsend=topic,
+                topic=topic,
+                source=self.agent,
+                dest=equipment_id,
+                action="DECLINE",
+                payload=dict(id=self.agent, reason="preserve_assigned", owner=origin),
+                vb=self.verbose
+            )
+            if self.verbose > 1:
+                self.write_log(
+                    f"Declined offer from {equipment_id}. "
+                    f"Material is assigned to {origin} and preserve assigned is active.",
+                    "5d0c8e2a-7b41-4f6e-9a3c-2e8b1f7d4c60"
+                )
             return 'CONTINUE'
 
         transfer_seconds = None

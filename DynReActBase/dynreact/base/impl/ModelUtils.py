@@ -1,3 +1,4 @@
+from bisect import bisect_right
 from datetime import datetime, timedelta, date
 from typing import Mapping, Sequence
 
@@ -524,7 +525,7 @@ class ModelUtils:
     def get_order_lot_times_with_fallback(site: Site, snapshot_provider: SnapshotProvider, snapshot: datetime | None = None,
                                           order: str|Sequence[str]|None=None, process: str|None=None) -> dict[str, dict[str, LotTimes]]|None:
         """
-        Provides the same functionality as SnapshotProvider.get_order_lots(), but with a fallback in case this method is not implemented
+        Provides the same functionality as SnapshotProvider.get_order_lot_times(), but with a fallback in case this method is not implemented
 
         Parameters:
             site:
@@ -576,11 +577,13 @@ class ModelUtils:
                     start_time = end_time
         return result
 
+    # TODO validate
     @staticmethod
-    def lots_for_assignments(equipment: dict[int, Equipment], snapshot: Snapshot, assignments: dict[str, OrderAssignment], start_time: datetime,
-                              previous_orders: dict[int, str] | None = None) -> dict[int, list[Lot]]:
+    def lots_for_assignments(equipment: Mapping[int, Equipment], snapshot: Snapshot, assignments: Mapping[str, OrderAssignment], start_time: datetime,
+                              previous_orders: Mapping[int, str] | None = None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None = None,
+                              lots_active: bool=False) -> tuple[Mapping[int, Sequence[Lot]], Mapping[str, tuple[datetime, datetime]]]:
         """
-        :return: dictionary with keys = equipment ids, values = lots
+        :return: dictionary with keys = equipment ids, values = lots; plus: order processing times
         """
         result: dict[int, dict[str, dict[int, str]]] = {}  # keys: equipment, lot_id, lot_idx, order
         for order, assignment in assignments.items():
@@ -596,43 +599,156 @@ class ModelUtils:
             lot_orders: dict[int, str] = result[plant][lot_id]
             lot_orders[lot_idx] = order
         result_sorted: dict[int, list[Lot]] = {}
+        order_times: dict[str, tuple[datetime, datetime]] = {}
         _empty = tuple()
         for plant_id, lots in result.items():
             lots_sorted: list[str] = sorted(lots)
             plant_lots: list[Lot] = []
-            existing_lots = {lot.id: lot for lot in snapshot.lots.get(plant_id, _empty) if
-                             lot.end_time is not None and lot.active}
+            eq_obj = equipment[plant_id]
+            existing_lots = {lot.id: lot for lot in snapshot.lots.get(plant_id, _empty) if lot.end_time is not None and lot.active}
             has_existing = len(existing_lots) > 0
-            lot_start = max(lot.end_time for lot in existing_lots.values()) if len(existing_lots) > 0 else start_time
+            lot_start = max(lot.end_time for lot in existing_lots.values()) if has_existing else start_time
             if previous_orders is not None and plant_id in previous_orders:
                 prev_order = snapshot.get_order(previous_orders[plant_id])
                 if prev_order is not None and prev_order.lots is not None:
-                    match = next((lot_id for lot_id in prev_order.lots.values() if lot_id in existing_lots), None)
+                    match = next((lot_id for lot_id in prev_order.lots.values() if lot_id in existing_lots.keys()), None)
                     if match is not None:
                         lot_start = existing_lots[match].end_time
-            # assuming full capacity operation => probably ok at this point
-            capa: float | None = equipment[plant_id].throughput_capacity
+            capa: float | None = eq_obj.throughput_capacity
+            mat_throughputs: Mapping[str, float]|None = eq_obj.material_throughput
+            """
+            lot_throughputs: dict[str, float] = {}
+            if eq_obj.material_throughput:
+                sample_order_by_lot = {lot: next(iter(lot_orders.values()))  for lot, lot_orders in lots.items()}
+                # determine if any of the specific material classes applies; per lot
+                mat_by_lot = {lot: next((mat for mat in snapshot.get_order(order, do_raise=True).material_classes.values() if mat in eq_obj.material_throughput), None) for lot, order in sample_order_by_lot.items()}
+                for lt, mat in mat_by_lot.items():
+                    if mat is None:
+                        continue
+                    lot_throughputs[lt] = eq_obj.material_throughput[mat]
+            """
+            eq_shifts: list[PlannedWorkingShift]|None = list(shifts.get(plant_id, _empty)) if shifts is not None else None
             for lot_id in lots_sorted:
                 order_data: dict[int, str] = lots[lot_id]
-                all_orders = [order for order in (snapshot.get_order(order) for order in order_data.values()) if
-                              order is not None]
+                all_orders = [order for order in (snapshot.get_order(order) for order in order_data.values()) if order is not None]
                 mat_weights = {}
                 lot_weight = 0.
+
+                lot_indices: list[int] = sorted(order_data)
+                start_time_lot = None
+                end_time_lot = None
+                if eq_shifts is not None:
+                    while len(eq_shifts) > 0 and eq_shifts[0].period[1] <= lot_start:
+                        eq_shifts.pop(0)
+                    if len(eq_shifts) == 0:
+                        lot_start = None
+                    elif eq_shifts[0].period[0] > lot_start:
+                        lot_start = eq_shifts[0].period[0]
+                #lot_throughput = lot_throughputs.get(lot_id, capa)
+                order_start = lot_start
                 for order in all_orders:
                     for cl in order.material_classes.values():
                         mat_weights[cl] = mat_weights.get(cl, 0.) + order.actual_weight
                     lot_weight += order.actual_weight
-                lot_indices: list[int] = sorted(order_data)
-                start_time = None
-                end_time = None
-                if capa is not None and capa > 0:
-                    duration = timedelta(hours=lot_weight / capa)
-                    start_time = lot_start
-                    end_time = lot_start + duration
-                    lot_start = end_time
-                lot = Lot(id=lot_id, equipment=plant_id, active=True, status=0,
-                          orders=[order_data[idx] for idx in lot_indices], weight=lot_weight,
-                          material_weights=mat_weights, start_time=start_time, end_time=end_time)
+                    if order_start is not None and capa is not None:
+                        start_time_order = None
+                        end_time_order = None
+                        order_mat = next((mat for mat in order.material_classes.values() if mat in mat_throughputs), None) if mat_throughputs is not None else None
+                        order_throughput = mat_throughputs[order_mat] if order_mat is not None else capa
+                        duration = timedelta(hours=lot_weight / order_throughput)
+                        if eq_shifts is not None and len(eq_shifts) > 0:  # should never be empty here
+                            start_time_order = max(eq_shifts[0].period[0], lot_start)
+                            aggregated_duration = timedelta()
+                            # determine end of order
+                            full_shifts_cnt = 0
+                            for idx, shift in enumerate(eq_shifts):
+                                if idx == 0 and shift.period[0] < lot_start:
+                                    shift_fraction = shift.worktime / (shift.period[1] - shift.period[0])
+                                    shift = shift.model_copy(update={"period": (lot_start, shift.period[1]), "worktime": shift_fraction * (shift.period[1] - lot_start) })
+                                if aggregated_duration + shift.worktime < duration:
+                                    aggregated_duration += shift.worktime
+                                    full_shifts_cnt += 1
+                                else:
+                                    shift_fraction = (duration-aggregated_duration)/shift.worktime
+                                    aggregated_duration = duration
+                                    end_time_order = shift.period[0] + shift_fraction * (shift.period[1] - shift.period[0])
+                                    break
+                            if end_time_order is None:  # not enough shifts scheduled
+                                end_time_order = eq_shifts[-1].period[1] + (duration - aggregated_duration)
+                            eq_shifts = eq_shifts[full_shifts_cnt:]
+                        else:
+                            start_time_order = order_start
+                            end_time_order = lot_start + duration
+                        order_times[order.id] = (start_time_order, end_time_order)
+                        order_start = end_time_order
+                        end_time_lot = end_time_order
+                        if start_time_lot is None:
+                            start_time_lot = start_time_order
+                lot = Lot(id=lot_id, equipment=plant_id, active=lots_active and start_time_lot is not None, status=1, orders=[order_data[idx] for idx in lot_indices], weight=lot_weight,
+                          material_weights=mat_weights, start_time=start_time_lot, end_time=end_time_lot)
                 plant_lots.append(lot)
             result_sorted[plant_id] = plant_lots
-        return result_sorted
+        return result_sorted, order_times
+
+    @staticmethod
+    def processing_time_for_duration(
+            total_duration: timedelta,
+            earliest_start_time: datetime,
+            shifts: Sequence[PlannedWorkingShift],
+            shift_starts: Sequence[datetime]|None=None) -> tuple[datetime|None, datetime|None, float]:
+        """
+        Determines the actual processing time based on shift information at a line.
+
+        Parameters:
+            total_duration: for full-capacity operation
+            earliest_start_time:
+            shifts:
+            shift_starts:
+
+        Returns:
+            start, end time, indicator if complete processing is possible within the specified shifts; if equal to 1, then full processing is possible,
+            otherwise the fraction indicates the portion processed
+        """
+        if len(shifts) == 0:
+            return None, None, 0
+        last = shifts[-1]
+        if earliest_start_time >= last.period[1]:
+            return None, None, 0
+        if earliest_start_time >= last.period[0] or len(shifts) == 1:
+            frac_worktime = last.worktime / (last.period[1] - last.period[0])
+            start = max(earliest_start_time, last.period[0])
+            end = min(last.period[1], start + total_duration / frac_worktime)
+            fraction = 1 if end <= last.period[1] else (end-start) / total_duration * frac_worktime
+            return start, end, fraction
+        shift_starts = shift_starts or [s.period[0] for s in shifts]
+        # binary search
+        shift_idx = bisect_right(shift_starts, earliest_start_time)
+        previous = shifts[shift_idx-1]
+        if earliest_start_time < previous.period[1]:
+            start_idx = shift_idx-1
+        else:
+            start_idx = shift_idx
+        done: timedelta = timedelta()
+        start = None
+        end = None
+        for shift_idx in range(start_idx, len(shifts)):
+            is_first = shift_idx == start_idx
+            shift = shifts[shift_idx]
+            start = start or max(earliest_start_time, shift.period[0])
+            max_duration = shift.worktime
+            if is_first and start > shift.period[0]:
+                max_duration = (start - shift.period[0])/(shift.period[1] - shift.period[0]) * max_duration
+            if done + max_duration <= total_duration:
+                done = done + max_duration
+                end = shift.period[1]
+                if done == total_duration:
+                    break
+            else:
+                missing_duration = total_duration - done
+                frac_working = shift.worktime / (shift.period[1] - shift.period[0])
+                end = (start if is_first else shift.period[0]) + missing_duration / frac_working
+                done = total_duration
+                break
+        fraction = 1 if done >= total_duration else done/total_duration
+        return start, end, fraction
+

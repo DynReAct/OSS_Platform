@@ -26,6 +26,7 @@ from pathlib import Path
 
 from dynreact.shortterm.common import sendmsgtopic, KeySearch
 from dynreact.shortterm.agents.agent import Agent
+from dynreact.shortterm.agents.equipment import parse_start_time
 from dynreact.shortterm.common.data.data_functions import end_auction
 from dynreact.shortterm.common.data.load_url import DOCKER_REPLICA
 from dynreact.shortterm.common.handler import DockerManager
@@ -218,6 +219,9 @@ class Log(Agent):
 
         # To keep every equipment in the same round
         self.current_round = 0
+        self.round_time = parse_start_time(start_time)
+        self.round_equipments: set[str] = set()
+        self.equipment_availability: dict[str, datetime | None] = {}
         self.ready_equipments = set()
         self.round_started_at = None
 
@@ -425,7 +429,8 @@ class Log(Agent):
         :rtype:  str
         """
 
-        self.write_log(f"Killing auction early, fatal error in one of the agents {dctmsg['source']}", "f8987e40-e3d3-4045-9e7d-f3b9c39b9e00")
+        detail = (dctmsg.get("payload") or {}).get("msg", "")
+        self.write_log(f"Killing auction early, fatal error in {dctmsg['source']}: {detail}", "f8987e40-e3d3-4045-9e7d-f3b9c39b9e00")
 
         self.results = {}
 
@@ -527,6 +532,9 @@ class Log(Agent):
             equipment_id = self._extract_equipment_id(agent)
             if equipment_id is not None:
                 self.expected_equipments.add(equipment_id)
+                self.equipment_availability[equipment_id] = parse_start_time(
+                    (dctmsg.get("payload") or {}).get("available_from")
+                )
             if self.verbose > 1:
                 self.write_log(
                     f"Added agent {agent} to the list of present agents. "
@@ -576,7 +584,10 @@ class Log(Agent):
         """Record that one equipment has closed the current round and is waiting for the next one."""
         payload = dctmsg.get("payload", {})
         equipment_key = str(payload.get("equipment"))
-        if payload.get("round") != self.current_round + 1 or equipment_key in self.finished_equipments:
+        if (payload.get("round") != self.current_round
+                or equipment_key not in self.round_equipments
+                or equipment_key in self.ready_equipments
+                or equipment_key in self.finished_equipments):
             self.write_log(
                 f"Ignoring ROUNDEND of equipment {equipment_key} for round {payload.get('round')}. "
                 f"Current round: {self.current_round}.",
@@ -584,24 +595,48 @@ class Log(Agent):
             )
             return 'CONTINUE'
 
+        available_from = parse_start_time(payload.get("available_from"))
+        if available_from is None or self.round_time is None or available_from <= self.round_time:
+            raise ValueError(f"Invalid next availability for equipment {equipment_key} in round {self.current_round}")
+        self.equipment_availability[equipment_key] = available_from
         self.ready_equipments.add(equipment_key)
         if self.verbose > 1:
             self.write_log(
                 f"Equipment {equipment_key} closed round {self.current_round}. Progress: "
-                f"{len(self.ready_equipments)} / {len(self.expected_equipments - self.finished_equipments)}.",
+                f"{len(self.ready_equipments)} / {len(self.round_equipments - self.finished_equipments)}.",
                 "0f3c4cc3-bb57-4e66-8c1e-5ce448a71f0d"
             )
         self.start_next_round_if_ready()
         return 'CONTINUE'
 
     def start_next_round_if_ready(self) -> None:
-        """Start the next round when every equipment still bidding has closed the current one."""
-        active_equipments = self.expected_equipments - self.finished_equipments
-        if not self.auction_start or not active_equipments or not active_equipments <= self.ready_equipments:
+        """Open the next round after the current participants close it."""
+        remaining = self.expected_equipments - self.finished_equipments
+        outstanding = self.round_equipments - self.ready_equipments - self.finished_equipments
+        if not self.auction_start or not remaining or outstanding:
             return
 
         self.current_round += 1
-        self.ready_equipments = set()
+        self.open_round("NEXTROUND")
+
+    def open_round(self, action: str) -> None:
+        """Advance the auction clock to the next availability and publish the round."""
+        remaining = self.expected_equipments - self.finished_equipments
+        if not remaining:
+            return
+        if self.round_time is None:
+            raise ValueError(f"Missing auction start time for {self.agent}")
+
+        availability = {
+            equipment: self.equipment_availability.get(equipment) or self.round_time
+            for equipment in remaining
+        }
+        self.round_time = max(self.round_time, min(availability.values()))
+        self.round_equipments = {
+            equipment for equipment, available_from in availability.items()
+            if available_from <= self.round_time
+        }
+        self.ready_equipments.clear()
         self.round_started_at = time.monotonic()
         sendmsgtopic(
             producer=self.producer,
@@ -609,16 +644,14 @@ class Log(Agent):
             topic=self.topic,
             source=self.agent,
             dest="EQUIPMENT:" + self.topic + ":.*",
-            action="NEXTROUND",
-            payload={"round": self.current_round},
+            action=action,
+            payload={
+                "round": self.current_round,
+                "round_time": self.round_time.isoformat(),
+                "equipments": sorted(self.round_equipments),
+            },
             vb=self.verbose
         )
-        if self.verbose > 1:
-            self.write_log(
-                f"All active equipments closed the previous round. Starting round {self.current_round} "
-                f"with {len(active_equipments)} equipments.",
-                "9bf8d3de-67d7-4e70-9bdd-e066b34205e1"
-            )
 
     def count_agents(self, agent_type: str) -> Any:
         """
@@ -686,18 +719,10 @@ class Log(Agent):
         :returns: Status of the handling
         :rtype:  str
         """
-        topic = dctmsg['topic']
-        sendmsgtopic(
-            producer=self.producer,
-            tsend=topic,
-            topic=topic,
-            source=self.agent,
-            dest="EQUIPMENT:" + topic + ":.*",
-            action="START",
-            vb=self.verbose
-        )
+        if self.auction_start:
+            return 'CONTINUE'
+        self.open_round("START")
         self.auction_start = True
-        self.round_started_at = time.monotonic()
         if self.verbose > 1:
             self.write_log(f"The auction has started!", "f9ea052e-b0e9-43b0-9368-acf295f28e56")
         return 'CONTINUE'
@@ -776,12 +801,22 @@ class Log(Agent):
 
         # Leave out the equipments that do not close the round in time, so the others do not wait forever
         round_timeout = _env_number("DYNREACT_ROUND_TIMEOUT", ROUND_TIMEOUT)
-        if self.ready_equipments and time.monotonic() - self.round_started_at > round_timeout:
-            for equipment_key in self.expected_equipments - self.finished_equipments - self.ready_equipments:
+        if self.round_started_at is not None and time.monotonic() - self.round_started_at > round_timeout:
+            outstanding = self.round_equipments - self.finished_equipments - self.ready_equipments
+            for equipment_key in sorted(outstanding):
                 self.write_log(
                     f"Equipment {equipment_key} did not close round {self.current_round} "
                     f"within {round_timeout:.0f}s. Leaving it out of the auction.",
                     "0abcf7b2-4557-4886-80a2-86611d7f5d3c"
+                )
+                sendmsgtopic(
+                    producer=self.producer,
+                    tsend=self.topic,
+                    topic=self.topic,
+                    source=self.agent,
+                    dest=f"EQUIPMENT:{re.escape(self.topic)}:{re.escape(equipment_key)}:.*",
+                    action="EXIT",
+                    vb=self.verbose,
                 )
                 self.handle_equipmentfinished_action(
                     dict(payload={"equipment": equipment_key, "reason": "round_timeout"})

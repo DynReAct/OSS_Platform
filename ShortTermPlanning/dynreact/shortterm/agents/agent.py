@@ -242,7 +242,7 @@ class Agent:
             dest="LOG:" + self.topic, action="WRITE", payload=dict(msg=msg, identifier=identifier), vb=self.verbose
         )
 
-    def handle_ping_action(self, dctmsg: dict) -> str:
+    def handle_ping_action(self, dctmsg: dict, payload: dict | None = None) -> str:
         """
         Send a message to the pinging agent (the LOG) to confirm the presence of this AGENT
 
@@ -260,7 +260,7 @@ class Agent:
             source=self.agent,
             dest=pinging_agent,
             action="PINGANSWER",
-            payload=dict(),
+            payload=payload or {},
             vb=self.verbose
         )
         return 'CONTINUE'

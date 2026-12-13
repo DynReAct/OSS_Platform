@@ -433,6 +433,8 @@ def generate_input_section(txt_def: Any) -> Any:
     return html.Div([
         html.P('Enter the ReferenceName for this simulation:'),
         dcc.Input(id='ag-ref', type='text', debounce=True, value=txt_def),
+        html.Label("Auction clock start (optional)", htmlFor="ag-clock-start"),
+        dcc.Input(id="ag-clock-start", type="datetime-local"),
         html.P(id='ag-err', style={'color': 'red'}),
         html.P(id='ag-out')
     ])
@@ -714,11 +716,14 @@ def set_ass_materials(matype: Any, plants: Any, ass_mats: Any) -> Any:
     State('auction-store', 'data'),
     State('has_initialized_session', 'data'),
     State({'type': 'equip-date', 'index': ALL}, 'value'),
+    State('ag-clock-start', 'value'),
+    State({'type': 'equip-date', 'index': ALL}, 'id'),
     prevent_initial_call=True
 )
 def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_end: Any, ag_restart: Any,
                           reftxt: Any, matype: Any, resources: Any, materials: Any, ass_type: Any, ass_materials: Any,
-                          auction_data: Any, has_initialized: Any, dates: Any) -> Any:
+                          auction_data: Any, has_initialized: Any, dates: Any, auction_start: str | None = None,
+                          date_ids: list[dict] | None = None) -> Any:
     """
     Handles all auction-related actions based on button clicks.
     Includes complete logic for both Orders and Materials material types.
@@ -754,8 +759,11 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
     triggered_id = ctx.triggered_id
 
     if triggered_id == 'ag-submit':
+        if date_ids is not None:
+            dates_by_equipment = {field["index"]: value for field, value in zip(date_ids, dates)}
+            dates = [dates_by_equipment.get(equipment) for equipment in (resources or [])]
         return handle_create_click(ag_create, reftxt, matype, resources, materials,
-                                  ass_type, ass_materials, auction, dates)
+                                  ass_type, ass_materials, auction, dates, auction_start)
     elif triggered_id == 'ag-start':
         return handle_start_click(ag_start, reftxt, auction)
     elif triggered_id == 'ag-refresh':
@@ -767,7 +775,7 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
 
     return dash.no_update
 
-def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lmats: Any, ass_type: Any, amats: Any, auction: Any, dates: Any) -> Any:
+def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lmats: Any, ass_type: Any, amats: Any, auction: Any, dates: Any, auction_start: str | None = None) -> Any:
     """
     Handles the logic when the 'Create Auction' button is clicked.
     Supports both Materials and Orders material types with proper conversion logic.
@@ -786,12 +794,6 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lm
     :rtype: tuple
     """
 
-    equip_configs = {}
-    for i, plant_name in enumerate(plnts):
-        equip_configs[plant_name] = {
-            "start_time": dates[i]
-        }
-
     current, _, snapshot = _get_page_context()
     if snapshot is None or current is None:
         text = "No active snapshot is available to resolve the selection."
@@ -801,6 +803,11 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lm
     assigned = (amats or []) if ass_type == 'Yes' else []
     snpshot = current.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
+        equip_configs = {
+            plant: {"start_time": datetime.datetime.fromisoformat(value).astimezone(datetime.timezone.utc)}
+            for plant, value in zip(plnts, dates) if value
+        }
+        t0 = datetime.datetime.fromisoformat(auction_start).astimezone(datetime.timezone.utc) if auction_start else None
         material_weights = oss_auction_material_weights(
             snapshot, state.get_site(), plnts, matype, selected, assigned,
         )
@@ -812,6 +819,7 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lm
             materials=os_mats,
             verbose=0,
             equip_configs=equip_configs,
+            auction_start_time=t0,
             material_weights=material_weights,
         )
         auction.equip = list(plnts)
@@ -1047,7 +1055,8 @@ def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any) -> Any:
 
 def initialize_auction(topic: str, snap_name: str, resources: list,
                        materials: list, verbose: int, equip_configs: dict,
-                       material_weights: dict[str, float] | None = None) -> tuple[str, int]:
+                       material_weights: dict[str, float] | None = None,
+                       auction_start_time: datetime.datetime | None = None) -> tuple[str, int]:
     """
     Starting the auction creation.
 
@@ -1090,6 +1099,7 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
         verbose=verbose,
         materials=materials,
         equip_configs=configs_by_id,
+        auction_start_time=auction_start_time,
         material_weights=material_weights,
     )
 
@@ -1187,11 +1197,14 @@ def update_equipment_inputs(selected_equipments: Any) -> Any:
         row = html.Div([
             html.Label(f"Machine: {equip}", style={"fontWeight": "bold", "width": "150px", "display": "inline-block"}),
 
-            dcc.Input(
-                id={'type': 'equip-date', 'index': equip},
-                type="datetime-local",
-                style={"margin-right": "20px"}
-            ),
+            html.Label([
+                "Available from ",
+                dcc.Input(
+                    id={'type': 'equip-date', 'index': equip},
+                    type="datetime-local",
+                    style={"margin-right": "20px"}
+                ),
+            ]),
             html.Hr()
         ], style={"margin-bottom": "15px", "display": "flex", "alignItems": "center"})
 

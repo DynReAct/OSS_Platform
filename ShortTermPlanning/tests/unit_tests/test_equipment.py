@@ -201,10 +201,12 @@ def test_confirmation_from_the_asked_material_moves_to_the_next_round(equipment:
     with patch.object(equipment_module, "get_new_equipment_status", return_value=equipment.status):
         assert equipment.handle_confirm_action(_confirm("m1")) == "CONTINUE"
     assert equipment.previous_price == 8.0 and equipment.accumulated_tons == 20.0
-    assert equipment.round_number == 1 and equipment.agent == f"EQUIPMENT:{TOPIC}:3:1"
+    assert equipment.round_number == 0 and equipment.agent == AGENT
     assert equipment.bids == [] and equipment.bid_to_confirm == {}
     assert _actions(sent) == ["ROUNDEND"]                   # the next round waits for NEXTROUND from the LOG
-    assert sent.call_args.kwargs["payload"] == {"equipment": "3", "round": 1}
+    assert sent.call_args.kwargs["payload"] == {
+        "equipment": "3", "round": 0, "available_from": "2026-01-01T08:00:06+00:00",
+    }
 
 
 def test_confirmation_from_another_material_is_an_error(equipment: Equipment, sent: MagicMock) -> None:
@@ -238,18 +240,47 @@ def test_assigned_removes_the_material_from_the_open_bids(equipment: Equipment) 
 
 # ---------------------------------------------------------------- NEXTROUND
 
-def test_nextround_starts_the_round_the_equipment_waits_for(equipment: Equipment, sent: MagicMock) -> None:
-    equipment.round_number = 1
-    equipment.handle_nextround_action({"topic": TOPIC, "payload": {"round": 1}})
-    assert "BID" in _actions(sent) and equipment.last_bid_time is not None
-
-
-@pytest.mark.parametrize("round_number, started", [(2, False), (1, True)])
-def test_other_or_repeated_nextround_is_ignored(equipment: Equipment, sent: MagicMock, round_number: int, started: bool) -> None:
-    equipment.round_number = round_number
-    equipment.last_bid_time = time.perf_counter() if started else None
-    equipment.handle_nextround_action({"topic": TOPIC, "payload": {"round": 1}})
+def test_equipment_can_skip_rounds_and_reject_duplicate_messages(equipment: Equipment, sent: MagicMock) -> None:
+    equipment.available_from = parse_start_time("2026-01-01T09:00:00Z")
+    equipment.handle_nextround_action({
+        "topic": TOPIC, "payload": {"round": 1, "round_time": "2026-01-01T08:30:00Z", "equipments": ["3"]},
+    })
     sent.assert_not_called()
+    message = {"topic": TOPIC, "payload": {"round": 3, "round_time": "2026-01-01T09:00:00Z", "equipments": ["3"]}}
+    equipment.handle_nextround_action(message)
+    equipment.handle_nextround_action(message)
+    sent.assert_called_once()
+    assert equipment.round_number == 3 and equipment.agent == f"EQUIPMENT:{TOPIC}:3:3"
+    assert sent.call_args.kwargs["payload"]["start_time"] == "2026-01-01T09:00:00Z"
+    assert sent.call_args.kwargs["payload"]["auction_start_time"] == "2026-01-01T08:00:00Z"
+
+
+def test_late_arrival_and_processing_are_both_included_in_availability(equipment: Equipment, sent: MagicMock) -> None:
+    equipment.bid_to_confirm = {"material": "m1", "price": 8.0, "arrival_time": "2026-01-01T08:30:00.500Z"}
+    with patch.object(equipment_module, "get_new_equipment_status", return_value=equipment.status):
+        assert equipment.handle_confirm_action(_confirm("m1")) == "CONTINUE"
+    assert sent.call_args.kwargs["payload"]["available_from"] == "2026-01-01T08:30:06.500000+00:00"
+
+
+def test_site_capacity_provides_duration_when_order_length_is_unknown(equipment: Equipment, sent: MagicMock) -> None:
+    equipment.operation_speed = None
+    equipment.site_throughput_tph = 80
+    equipment.bid_to_confirm = {"material": "m1", "price": 8.0}
+    with patch.object(equipment_module, "get_new_equipment_status", return_value=equipment.status):
+        assert equipment.handle_confirm_action(_confirm("m1")) == "CONTINUE"
+    assert sent.call_args.kwargs["payload"]["available_from"] == "2026-01-01T08:15:00+00:00"
+
+
+def test_unknown_duration_reports_a_fatal_error_to_log(equipment: Equipment) -> None:
+    equipment.operation_speed = None
+    equipment.bid_to_confirm = {"material": "m1", "price": 8.0}
+    with (patch.object(equipment, "throughput_tph", return_value=None),
+          patch("dynreact.shortterm.agents.agent.sendmsgtopic") as sent):
+        assert equipment.process_message("CONFIRM", _confirm("m1")) == "ERROR"
+    message = sent.call_args.kwargs
+    assert message["action"] == "RECIEVEERROR" and message["dest"] == f"LOG:{TOPIC}"
+    assert "Cannot schedule confirmed material" in message["payload"]["msg"]
+    assert equipment.start_time == START and equipment.accumulated_tons == 0
 
 
 # ---------------------------------------------------------------- CREATE

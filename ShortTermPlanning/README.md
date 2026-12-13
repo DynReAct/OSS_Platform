@@ -178,6 +178,26 @@ Run the focused regression checks from the repository root:
 PYTHONPATH=OSS_Platform/DynReActService:OSS_Platform/DynReActBase:OSS_Platform/SampleUseCase:OSS_Platform/ShortTermPlanning python OSS_Platform/ShortTermPlanning/tests/regression/test_oss_startup.py
 ```
 
+### Auction start and equipment availability
+
+Use **Auction clock start** to choose the planning reference time. Leave it
+blank to use the launch time. Set the date/time beside each equipment only
+if it has an availability constraint. An equipment with a blank date or a
+date at or before the auction clock can bid immediately. An equipment with a
+later date joins when the planning clock reaches it.
+
+After a confirmed assignment, the equipment becomes available again when
+that order is expected to finish. A late material arrival pushes the
+finish time out by the delay. The auction advances through these planned
+times automatically, so you can schedule equipment for later in the day
+without waiting until then to get a result.
+
+If the auction reports an unknown processing duration, check the selected
+equipment's throughput in the site configuration or its `EQUIPMENT_TPH`
+override, and check that the order has usable length or tonnage data.
+See [Auction clock and equipment availability](docs/shorttermplanning.md#auction-clock-and-equipment-availability)
+for the scheduling rules.
+
 ### Empty-line stateful costs
 
 An empty line has `current_order: null`. The agent must call

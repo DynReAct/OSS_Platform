@@ -350,7 +350,8 @@ def create_auction(
         equip_configs: dict[str, dict[str, Any]] | None = None,
         target_tons: dict[str, int | float | str] | None = None,
         material_weights: dict[str, float] | None = None,
-        preserve_assigned: bool = False) -> tuple[str, int]:
+        preserve_assigned: bool = False,
+        auction_start_time: datetime | str | None = None) -> tuple[str, int]:
     """
     Creates an auction by instructing the master LOG, EQUIPMENTS and MATERIAL to clone themselves to follow a new topic
 
@@ -362,6 +363,8 @@ def create_auction(
     :param str act: Preferred auction name, otherwise a random name will be assigned
     :param int nmaterials: Maximum number of cloned used for each equipment (default is to clone all). Can't be used along materials param
     :param list materials: Selected materials to generate the auction, can't be used along nmaterials
+    :param auction_start_time: Initial auction clock, independent of equipment availability.
+    :param dict equip_configs: Per-equipment settings, including an optional availability start time.
     :param dict material_weights: Optional local tonnage by representative material ID.
     :param dict target_tons: Optional target tonnage by equipment id. Missing values default in the equipment agent.
     :param bool preserve_assigned: If True, materials assigned to one of the equipments only bid to that equipment.
@@ -378,19 +381,19 @@ def create_auction(
         raise Exception(f"{dt} | ERROR: Cannot specify both nmaterials and materials")
 
     configs = equip_configs or {}
-    configured_times = set()
+    t0 = parse_start_time(auction_start_time or None) or datetime.now(timezone.utc)
+    start_time = t0.isoformat().replace("+00:00", "Z")
+    equipment_start_times = {}
     for equipment in equipments:
         config = configs.get(equipment, configs.get(str(equipment))) or {}
-        value = config.get("start_time")
-        if value:
-            configured_times.add(parse_start_time(value))
-    if len(configured_times) > 1:
-        raise ValueError("All equipment in an auction must share the same start time")
-    t0 = next(iter(configured_times), None) or datetime.now(timezone.utc)
-    start_time = t0.isoformat().replace("+00:00", "Z")
+        availability = parse_start_time(config.get("start_time") or None)
+        if availability is not None:
+            equipment_start_times[equipment] = availability.isoformat().replace("+00:00", "Z")
 
     # LOG-only lifecycle checks have no snapshot or transport dependency.
     data_setup = DataSetup(verbose=verbose, snapshot_time=snapshot) if equipments or materials else None
+
+    site_throughputs = dict(data_setup.get_equipment_throughputs()) if data_setup is not None and equipments else {}
 
     scoped_material_params = {}
     if material_weights:
@@ -464,11 +467,15 @@ def create_auction(
             variables=KeySearch.dump_model()
         )
 
-        # Throughput of the equipment, so the equipment agent can advance its start time after
-        # each assigned order (EquipmentAgent.move_to_next_round already does it when operation_speed > 0).
+        if equipment in equipment_start_times:
+            payload_data["available_from"] = equipment_start_times[equipment]
+
+        # Allow a caller with coil lengths to supply the processing speed in metres per second.
         equipment_config = configs.get(equipment, configs.get(str(equipment))) or {}
         if equipment_config.get("operation_speed") is not None:
             payload_data['operation_speed'] = float(equipment_config["operation_speed"])
+        if (site_throughput := site_throughputs.get(str(equipment))) is not None:
+            payload_data["site_throughput_tph"] = site_throughput
 
         equipment_target_tons = target_tons.get(equipment, target_tons.get(str(equipment)))
         if equipment_target_tons is not None:
@@ -955,7 +962,7 @@ def main() -> Any:
     )
     ap.add_argument(
         "-st", "--start_time", dest="start_time", type=str,
-        help="Start time"
+        help="Initial auction clock in ISO 8601 (default: launch time)"
     )
     ap.add_argument(
         "-pa", "--preserve_assigned", dest="preserve_assigned", action="store_true",
@@ -1065,13 +1072,12 @@ def execute_short_term_planning(args: dict) -> Any:
     results = {}
     results_json = args.get("results_json")
 
-    equip_configs = {equipment: {'start_time': start_time} for equipment in equipments} if start_time else None
     consumer = None
     try:
         consumer = create_callback_consumer(ip, _key_str("TOPIC_CALLBACK"))
         act, n_agents = create_auction(
             equipments=equipments, producer=producer, verbose=verbose,
-            nmaterials=nmaterials, snapshot=snapshot, equip_configs=equip_configs,
+            nmaterials=nmaterials, snapshot=snapshot, auction_start_time=start_time,
             preserve_assigned=preserve_assigned
         )
 

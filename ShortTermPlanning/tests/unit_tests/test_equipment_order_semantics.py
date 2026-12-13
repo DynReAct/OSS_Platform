@@ -35,7 +35,7 @@ def test_move_to_next_round_advances_time_with_total_order_length() -> None:
     )
     equipment.producer = None
 
-    with patch("dynreact.shortterm.agents.equipment.get_new_equipment_status", return_value=equipment.status), patch.object(equipment, "handle_start_action", return_value="CONTINUE"):
+    with patch("dynreact.shortterm.agents.equipment.get_new_equipment_status", return_value=equipment.status), patch("dynreact.shortterm.agents.equipment.sendmsgtopic"):
         result = equipment.move_to_next_round({
             "id": "coil-1",
             "order": {
@@ -47,5 +47,5 @@ def test_move_to_next_round_advances_time_with_total_order_length() -> None:
     assert result == "CONTINUE"
     assert equipment.accumulated_tons == 20.0
     assert equipment.start_time == datetime(2026, 6, 27, 4, 0, 6, tzinfo=timezone.utc)
-    assert equipment.round_number == 1
-    assert equipment.agent == "EQUIPMENT:auction-topic:VEA10:1"
+    assert equipment.round_number == 0
+    assert equipment.agent == "EQUIPMENT:auction-topic:VEA10:0"

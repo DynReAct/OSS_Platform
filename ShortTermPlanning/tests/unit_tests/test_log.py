@@ -32,7 +32,8 @@ def log(tmp_path: Any) -> Any:
     """A parent LOG writing to a temporary file, with Kafka, Docker and the Kafka admin mocked."""
     with patch("dynreact.shortterm.agents.agent.Producer"), patch("dynreact.shortterm.agents.agent.Consumer"), \
             patch.object(log_module, "AdminClient"), patch.object(log_module.DockerManager, "__init__", return_value=None):
-        agent = Log(topic=TOPIC, agent=f"LOG:{TOPIC}", log_file=str(tmp_path / f"{TOPIC}.log"))
+        agent = Log(topic=TOPIC, agent=f"LOG:{TOPIC}", log_file=str(tmp_path / f"{TOPIC}.log"),
+                    start_time="2026-01-01T08:00:00Z")
     yield agent
     logger = logging.getLogger(TOPIC)
     for handler in list(logger.handlers):
@@ -199,7 +200,7 @@ def _started_with_two_equipments(log: Log) -> None:
     log.total_num_agents = 2
     for number in (3, 4):
         log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:{number}:0"})
-    log.auction_start = True
+    log.handle_start_action({"topic": TOPIC})
 
 
 def test_the_auction_is_complete_only_when_every_equipment_finished(log: Log) -> None:
@@ -266,34 +267,69 @@ def test_a_fatal_error_of_an_agent_discards_the_results_and_ends_the_auction(log
 
 # ---------------------------------------------------------------- rounds
 
-def test_the_next_round_starts_once_every_equipment_closed_the_current_one(log: Log, sent: MagicMock) -> None:
+def _roundend(log: Log, equipment: str, available_from: str, round_number: int = 0) -> None:
+    log.handle_roundend_action({
+        "payload": {"equipment": equipment, "round": round_number, "available_from": available_from},
+    })
+
+
+def test_the_next_round_starts_once_every_participant_closed_the_current_one(log: Log, sent: MagicMock) -> None:
     _started_with_two_equipments(log)
-    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
-    sent.assert_not_called()                                   # equipment 4 is still bidding
-    log.handle_roundend_action({"payload": {"equipment": "4", "round": 1}})
+    sent.reset_mock()
+    _roundend(log, "3", "2026-01-01T09:00:00Z")
+    _roundend(log, "3", "2026-01-01T08:01:00Z")  # Duplicate must not change availability.
+    sent.assert_not_called()
+    _roundend(log, "4", "2026-01-01T10:00:00Z")
     kwargs = sent.call_args.kwargs
     assert kwargs["action"] == "NEXTROUND" and kwargs["dest"] == f"EQUIPMENT:{TOPIC}:.*"
-    assert kwargs["payload"] == {"round": 1}
+    assert kwargs["payload"] == {"round": 1, "round_time": "2026-01-01T09:00:00+00:00", "equipments": ["3"]}
     assert log.current_round == 1 and log.ready_equipments == set()
+
+
+def test_deferred_equipment_can_join_and_equipment_can_rejoin_a_later_round(log: Log, sent: MagicMock) -> None:
+    log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:3:0"})
+    log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:4:0",
+                                  "payload": {"available_from": "2026-01-01T08:30:00Z"}})
+    log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:5:0",
+                                  "payload": {"available_from": "2026-01-01T07:30:00Z"}})
+    log.handle_start_action({"topic": TOPIC})
+    assert sent.call_args.kwargs["payload"]["equipments"] == ["3", "5"]
+
+    _roundend(log, "3", "2026-01-01T09:00:00Z")
+    _roundend(log, "5", "2026-01-01T09:00:00Z")
+    assert sent.call_args.kwargs["payload"] == {"round": 1, "round_time": "2026-01-01T08:30:00+00:00", "equipments": ["4"]}
+
+    _roundend(log, "4", "2026-01-01T09:00:00Z", round_number=1)
+    assert sent.call_args.kwargs["payload"] == {"round": 2, "round_time": "2026-01-01T09:00:00+00:00", "equipments": ["3", "4", "5"]}
+
+
+def test_initial_round_jumps_to_first_availability_if_no_equipment_is_free(log: Log, sent: MagicMock) -> None:
+    for equipment, hour in (("3", "10"), ("4", "09")):
+        log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:{equipment}:0",
+                                      "payload": {"available_from": f"2026-01-01T{hour}:00:00Z"}})
+    log.handle_start_action({"topic": TOPIC})
+    assert sent.call_args.kwargs["payload"] == {"round": 0, "round_time": "2026-01-01T09:00:00+00:00", "equipments": ["4"]}
+    assert log.start_time == "2026-01-01T08:00:00Z"
 
 
 def test_a_finished_equipment_does_not_block_the_round(log: Log, sent: MagicMock) -> None:
     _started_with_two_equipments(log)
-    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
+    _roundend(log, "3", "2026-01-01T09:00:00Z")
     log.handle_equipmentfinished_action({"payload": {"equipment": "4"}})
     assert sent.call_args.kwargs["action"] == "NEXTROUND"
 
 
-def test_a_late_equipment_is_left_out_of_the_round(log: Log, sent: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_timeout_excludes_only_overdue_participants(log: Log, sent: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DYNREACT_ROUND_TIMEOUT", "10")
-    _started_with_two_equipments(log)
+    log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:3:0"})
+    log.handle_pinganswer_action({"source": f"EQUIPMENT:{TOPIC}:4:0",
+                                  "payload": {"available_from": "2026-01-01T08:30:00Z"}})
+    log.handle_start_action({"topic": TOPIC})
     log.round_started_at = time.monotonic() - 11
     log.callback_before_message()
-    assert log.finished_equipments == set()                    # nobody has closed the round, so nobody is late
-    log.handle_roundend_action({"payload": {"equipment": "3", "round": 1}})
-    log.callback_before_message()
-    assert log.finished_equipments == {"4"}
+    assert log.finished_equipments == {"3"}
     assert sent.call_args.kwargs["action"] == "NEXTROUND"
+    assert sent.call_args.kwargs["payload"]["equipments"] == ["4"]
 
 
 # ---------------------------------------------------------------- CREATE

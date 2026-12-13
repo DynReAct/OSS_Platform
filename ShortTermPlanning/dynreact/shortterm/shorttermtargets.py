@@ -60,5 +60,5 @@ class ShortTermTargets(BaseModel):
     ENERGY_PRICE_WEIGHT: float | None = Field(default=0.0, description="Weight of the energy cost in the equipment's bid profit (0 = off).")
     ENERGY_PRICE_PROFILE: list[dict] | None = Field(default=None, description="Piecewise-constant electricity price: [{'from': ISO time, 'price': float}].")
     ENERGY_KWH_PER_T: float | None = Field(default=1.0, description="Specific energy of processing (kWh per tonne) used in the energy cost.")
-    ENERGY_DEFAULT_TPH: float | None = Field(default=90.0, description="Throughput (t/h) used for the processing window when operation_speed is unknown.")
-    EQUIPMENT_TPH: dict[str, float] | None = Field(default=None, description="Throughput (t/h) per equipment id; advances the equipment start time after each assigned order.")
+    ENERGY_DEFAULT_TPH: float | None = Field(default=90.0, description="Fallback throughput (t/h) for energy pricing only.")
+    EQUIPMENT_TPH: dict[str, float] | None = Field(default=None, description="Processing throughput override (t/h) per equipment id, taking precedence over nominal site capacity.")

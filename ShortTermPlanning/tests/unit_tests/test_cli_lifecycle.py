@@ -70,15 +70,26 @@ def test_log_only_creation_has_no_snapshot_or_transport_dependency(materials):
         ("CREATE", "LOG:dynGEN"), ("WRITE", f"LOG:{topic}")]
 
 
-def test_conflicting_start_times_are_rejected_before_launch():
+def test_equipment_availability_is_independent_of_the_auction_start():
     configs = {
         "7": {"start_time": "2026-01-01T08:00:00Z"},
         "8": {"start_time": "2026-01-01T09:00:00Z"},
     }
     admin = MagicMock()
-    with pytest.raises(ValueError, match="must share the same start time"):
-        planning.create_auction(["7", "8"], MagicMock(), 0, equip_configs=configs, admin_client=admin)
-    admin.create_topics.assert_not_called()
+    with (patch.object(planning, "DataSetup") as data,
+          patch.object(planning, "topic_exist", return_value=False),
+          patch.object(planning, "sendmsgtopic") as sent):
+        data.return_value.get_equipment_throughputs.return_value = {"7": 80, "8": 60}
+        planning.create_auction(
+            ["7", "8"], MagicMock(), 0, materials=[], equip_configs=configs, admin_client=admin,
+            auction_start_time="2026-01-01T08:30:00Z",
+        )
+    payloads = [call.kwargs["payload"] for call in sent.call_args_list if call.kwargs["action"] == "CREATE"]
+    assert [payload["start_time"] for payload in payloads] == ["2026-01-01T08:30:00Z"] * 3
+    assert [payload["site_throughput_tph"] for payload in payloads[1:]] == [80, 60]
+    assert [payload["available_from"] for payload in payloads[1:]] == [
+        "2026-01-01T08:00:00Z", "2026-01-01T09:00:00Z",
+    ]
 
 
 def test_cli_exports_results_with_auction_start_time(tmp_path):

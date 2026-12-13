@@ -11,6 +11,7 @@ Version History:
 import time
 from typing import Any, cast
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 
 from sphinx.ext.ifconfig import ifconfig
 
@@ -166,7 +167,8 @@ class Equipment(Agent):
     def __init__(
             self, topic: str, agent: str, status: dict, operation_speed: float | None = None,
             start_time: datetime | str | None = None, current_order_length: float | None = None,
-            target_tons: float = DEFAULT_TARGET_TONS, accumulated_tons: float = 0.0, manager: bool = True
+            target_tons: float = DEFAULT_TARGET_TONS, accumulated_tons: float = 0.0, manager: bool = True,
+            available_from: datetime | str | None = None, site_throughput_tph: float | None = None
     ) -> None:
 
         super().__init__(topic=topic, agent=agent)
@@ -194,6 +196,7 @@ class Equipment(Agent):
             self.handler = DockerManager(tag=f"equipment{DOCKER_REPLICA}")
 
         self.operation_speed = operation_speed
+        self.site_throughput_tph = site_throughput_tph
         self.round_number = 0
         self.status = status
         self.equipment = 0
@@ -205,6 +208,8 @@ class Equipment(Agent):
 
         self.auction_start_time = parse_start_time(start_time)
         self.start_time = self.auction_start_time
+        self.available_from = parse_start_time(available_from) or self.auction_start_time
+        self.last_started_round = -1
 
         self.current_order_length = current_order_length
         self.target_tons = _coerce_float(target_tons, DEFAULT_TARGET_TONS)
@@ -245,16 +250,21 @@ class Equipment(Agent):
         return self.accumulated_tons >= self.target_tons
 
     def move_to_next_round(self, material_params: dict) -> str:
-        """
-        Moves the equipment to the next round by updating its status according to the assigned material's parameters,
-        updating its name with the next round number, and telling the LOG that it has closed its round.
-        The round starts when the LOG sends NEXTROUND, once every equipment has closed the previous one.
-
-        :param dict material_params:
-        :return: Status of the handling.
-        :rtype: str
-        """
+        """Close the current round and report when the confirmed order frees the equipment."""
         assigned_tons = material_weight_tons(material_params)
+        duration = self.processing_duration(assigned_tons, self.current_order_length)
+        if duration is None or duration <= timedelta(0) or self.start_time is None:
+            material = self.bid_to_confirm.get("material") or material_params.get("id")
+            raise ValueError(
+                f"Cannot schedule confirmed material {material} on {self.agent}: "
+                f"round start={self.start_time}, length={self.current_order_length} m, "
+                f"speed={self.operation_speed} m/s, weight={assigned_tons} t, "
+                f"throughput={self.throughput_tph()} t/h"
+            )
+        arrival = parse_start_time(self.bid_to_confirm.get("arrival_time"))
+        processing_start = max(self.start_time, arrival) if arrival is not None else self.start_time
+        self.available_from = processing_start + duration
+        self.start_time = self.available_from
         self.accumulated_tons += assigned_tons
         new_status = get_new_equipment_status(material_params=material_params, equipment_status=self.status, verbose=self.verbose)
         self.status = new_status if new_status is not None else self.status
@@ -269,23 +279,10 @@ class Equipment(Agent):
             )
             return 'END'
 
-        roundless_name = self.agent[:self.agent.rfind(":")]
-        self.round_number += 1
-        self.agent = roundless_name + f":{self.round_number}"
-        if self.verbose > 1:
-            self.write_log(f"Moved equipment {roundless_name} to round {self.round_number}. New status: {self.status}", "eb019471-fbda-43bb-907f-951e503f366e")
-
         self.iter_post_bid = 0
         self.bids = []
         self.last_bid_time = None
         self.bid_to_confirm = dict()
-
-        if self.start_time is not None and self.current_order_length and self.operation_speed and self.operation_speed > 0:
-            self.start_time += timedelta(seconds=self.current_order_length / self.operation_speed)
-        elif self.start_time is not None and assigned_tons > 0 and self.throughput_tph():
-            # Order length unknown (create_auction sends no coil lengths): advance with the tonnage and the
-            # equipment throughput from EQUIPMENT_TPH, so later rounds bid against the real free time.
-            self.start_time += timedelta(hours=assigned_tons / self.throughput_tph())
 
         self.current_order_length = None
         sendmsgtopic(
@@ -295,27 +292,21 @@ class Equipment(Agent):
             source=self.agent,
             dest="LOG:" + self.topic,
             action="ROUNDEND",
-            payload={"equipment": self.logical_equipment_id(), "round": self.round_number},
+            payload={"equipment": self.logical_equipment_id(), "round": self.round_number,
+                     "available_from": self.available_from.isoformat()},
             vb=self.verbose
         )
         return 'CONTINUE'
 
-    def handle_nextround_action(self, dctmsg: dict) -> str:
-        """
-        Handles the NEXTROUND action. The LOG sends it when every equipment has closed the previous round.
-        It starts the round if it is the one this equipment is waiting for and it has not started it yet.
-
-        :param dict dctmsg: Message dictionary
-        :return: Status of the handling
-        :rtype: str
-        """
-        if dctmsg['payload']['round'] != self.round_number or self.last_bid_time is not None:
-            return 'CONTINUE'
-        full_msg = dict(
-            source=self.agent, dest=self.agent, topic=self.topic, action='START',
-            payload=dict(price=self.previous_price)
+    def handle_ping_action(self, dctmsg: dict, payload: dict | None = None) -> str:
+        available_from = self.available_from
+        return super().handle_ping_action(
+            dctmsg, {"available_from": available_from.isoformat()} if available_from is not None else {}
         )
-        return self.handle_start_action(full_msg)
+
+    def handle_nextround_action(self, dctmsg: dict) -> str:
+        """Check eligibility again when LOG announces a new round."""
+        return self.handle_start_action(dctmsg)
 
     def handle_create_action(self, dctmsg: dict) -> str:
         """
@@ -362,6 +353,10 @@ class Equipment(Agent):
             }
             if start_time is not None:
                 init_kwargs["start_time"] = start_time
+            if payload.get("available_from") is not None:
+                init_kwargs["available-from"] = payload["available_from"]
+            if payload.get("site_throughput_tph") is not None:
+                init_kwargs["site-throughput-tph"] = payload["site_throughput_tph"]
 
             self.enqueue_replica(name=f"{topic}_{equipment}", agent="equipment", mode="replica", params=init_kwargs, auto_remove=True)
 
@@ -385,9 +380,23 @@ class Equipment(Agent):
         """
         topic = dctmsg['topic']
         payload = dctmsg['payload']
-        previous_price = payload.get('price')
-        if self.auction_start_time is None or self.start_time is None:
-            raise ValueError(f"Missing auction start_time for {self.agent}")
+        round_number = payload.get("round", 0)
+        if round_number <= self.last_started_round:
+            return 'CONTINUE'
+        participants = payload.get("equipments")
+        if participants is not None and self.logical_equipment_id() not in participants:
+            return 'CONTINUE'
+        round_time = parse_start_time(payload.get("round_time")) or self.auction_start_time
+        if round_time is None or self.auction_start_time is None:
+            raise ValueError(f"Missing auction start time for {self.agent}")
+        if self.available_from is not None and self.available_from > round_time:
+            return 'CONTINUE'
+
+        self.round_number = round_number
+        self.last_started_round = round_number
+        self.agent = f"{self.agent.rsplit(':', 1)[0]}:{round_number}"
+        self.start_time = round_time
+        previous_price = payload.get('price', self.previous_price)
         bid_payload = dict(
             id=self.agent,
             status=self.status,
@@ -426,6 +435,8 @@ class Equipment(Agent):
         :rtype: str
         """
         payload = dctmsg['payload']
+        if self.last_started_round >= 0 and self.last_bid_time is None:
+            return 'CONTINUE'
         material_params = payload['material_params']
         bidding_price = payload['price']
         arrival_time = parse_start_time(payload.get('arrival_time'))
@@ -443,13 +454,13 @@ class Equipment(Agent):
                 )
             return 'CONTINUE'
 
-        profit = bidding_price - prod_cost - self.energy_cost(material_params, payload.get('order_length'))
+        profit = bidding_price - prod_cost - self.energy_cost(material_params, payload.get('order_length'), arrival_time)
         is_tardy = arrival_time is not None and self.start_time is not None and arrival_time > self.start_time
         bid = dict(
             material=payload['id'],
             profit=profit,
             price=bidding_price,
-            arrival_time=arrival_time.strftime('%Y-%m-%dT%H:%M:%SZ') if arrival_time is not None else None,
+            arrival_time=arrival_time.isoformat() if arrival_time is not None else None,
             transfer_seconds=transfer_seconds,
             lateness_seconds=lateness_seconds,
             is_tardy=is_tardy,
@@ -476,14 +487,26 @@ class Equipment(Agent):
         return 'CONTINUE'
 
     def throughput_tph(self) -> float | None:
-        """Throughput (t/h) of this equipment from EQUIPMENT_TPH in the STP context, or ``None``."""
+        """Return a positive throughput override or nominal site capacity in tonnes per hour."""
         table = _energy_setting("EQUIPMENT_TPH", None)
-        if not isinstance(table, dict):
-            return None
-        value = _coerce_optional_float(table.get(self.logical_equipment_id()))
-        return value if value and value > 0 else None
+        override = table.get(self.logical_equipment_id()) if isinstance(table, dict) else None
+        for candidate in (override, self.site_throughput_tph):
+            value = _coerce_optional_float(candidate)
+            if value and isfinite(value) and value > 0:
+                return value
+        return None
 
-    def energy_cost(self, material_params: dict, order_length: float | None) -> float:
+    def processing_duration(self, tons: float, order_length: float | None) -> timedelta | None:
+        length = _coerce_optional_float(order_length)
+        speed = self.operation_speed
+        if length and isfinite(length) and length > 0 and speed and isfinite(speed) and speed > 0:
+            return timedelta(seconds=length / speed)
+        throughput = self.throughput_tph()
+        if throughput is not None and isfinite(tons) and tons > 0:
+            return timedelta(hours=tons / throughput)
+        return None
+
+    def energy_cost(self, material_params: dict, order_length: float | None, arrival_time: datetime | None = None) -> float:
         """
         Weighted energy cost of processing the material from this equipment's current start time
         (ENERGY_PRICE_WEIGHT x kWh x average price of ENERGY_PRICE_PROFILE over the processing window).
@@ -493,15 +516,12 @@ class Equipment(Agent):
         if weight <= 0 or self.start_time is None:
             return 0.0
         tons = material_weight_tons(material_params)
-        length = _coerce_optional_float(order_length)
-        if length and self.operation_speed and self.operation_speed > 0:
-            duration_s = length / self.operation_speed
-        elif self.throughput_tph():
-            duration_s = 3600.0 * tons / self.throughput_tph()
-        else:
-            duration_s = 3600.0 * tons / _coerce_float(_energy_setting("ENERGY_DEFAULT_TPH", 90.0), 90.0)
-        avg = energy_price_average(_energy_setting("ENERGY_PRICE_PROFILE", None), self.start_time,
-                                   self.start_time + timedelta(seconds=duration_s))
+        duration = self.processing_duration(tons, order_length)
+        if duration is None:
+            duration = timedelta(hours=tons / _coerce_float(_energy_setting("ENERGY_DEFAULT_TPH", 90.0), 90.0))
+        processing_start = max(self.start_time, arrival_time) if arrival_time is not None else self.start_time
+        avg = energy_price_average(_energy_setting("ENERGY_PRICE_PROFILE", None), processing_start,
+                                   processing_start + duration)
         if avg is None:
             return 0.0
         return weight * _coerce_float(_energy_setting("ENERGY_KWH_PER_T", 1.0), 1.0) * tons * avg
@@ -542,8 +562,8 @@ class Equipment(Agent):
         payload = dctmsg['payload']
         material = payload['id']
         material_params = payload['material_params']
-        self.current_order_length = payload['order_length']
-
+        if self.last_started_round >= 0 and self.last_bid_time is None:
+            return 'CONTINUE'
         if material != self.bid_to_confirm['material']:
             error_msg = (
                 f"The sender of the confirmation {material} does not match "
@@ -553,6 +573,7 @@ class Equipment(Agent):
                 self.write_log(f"ERROR: {error_msg}", "8515a8be-49c3-4f18-8748-55126f15bb97")
             raise RuntimeError(error_msg)
 
+        self.current_order_length = payload.get('order_length')
         self.previous_price = self.bid_to_confirm['price']
         if self.verbose > 1:
             self.write_log(

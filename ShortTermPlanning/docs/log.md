@@ -4,6 +4,29 @@ First Prototype of Kubernetes oriented solution for the LOG service
 
 ---
 
+## Round coordination
+
+The LOG agent waits for the configured number of replicas to respond to `PING`.
+Equipment registers its initial `available_from` on `PINGANSWER`, including
+equipment that will sit out the first round. This startup check is distinct
+from the per-round barrier, which includes only the selected participants.
+
+- `START` and `NEXTROUND` carry the global `round` number, the ISO 8601
+  `round_time`, and the selected equipment IDs in `equipments`.
+- After confirming a material and calculating its next availability, a
+  continuing equipment sends `ROUNDEND` with the round it just closed and its
+  new `available_from`. LOG accepts one closure per participant per round.
+  Nonparticipants and repeated or stale closures do not count.
+- An equipment sends `EQUIPMENTFINISHED` when it reaches its target or has no
+  bids left. LOG removes it from future rounds. The auction is complete when
+  every registered equipment has finished.
+- `DYNREACT_ROUND_TIMEOUT` defaults to 600 wall-clock seconds. LOG logs and
+  sends `EXIT` to overdue participants and excludes them from future rounds.
+  Equipment still waiting for its planned availability is outside this timeout.
+- An assignment with an unknown processing duration follows the fatal
+  `RECIEVEERROR` path. LOG records the equipment, material and input values,
+  clears the incomplete results and ends the auction.
+
 ## Log files, rotation and retention
 
 Every auction has its own LOG agent, which stores all the messages of the topic in `<LOG_FILE_PATH>/<topic>.log`.

@@ -97,6 +97,16 @@ class DataSetup:
         return equipment_materials
 
 
+    def get_equipment_throughputs(self) -> dict[str, float]:
+        """Read nominal equipment capacity in tonnes per hour from the site model."""
+        site = load_url_json_get(URL_SITE, verbose=self.verbose)
+        return {
+            str(equipment["id"]): equipment["throughput_capacity"]
+            for equipment in site.get("equipment", [])
+            if equipment.get("throughput_capacity") is not None
+        }
+
+
     def get_material_params(self, material_id: str | int) -> dict:
         """
         Get the parameters of the given material.

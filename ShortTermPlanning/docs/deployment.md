@@ -304,3 +304,17 @@ launches and waits for in-flight Docker operations; periodic reaping resumes onc
 the launch queue drains. Logs include total launch duration and Docker start
 duration per worker. Real startup throughput must be measured on the deployed
 fleet; offline tests do not establish a performance speedup.
+
+## Deploying availability-based auction rounds
+
+Deploy the launcher and the parent and replica agent images from the same
+revision. The round protocol carries equipment availability and the auction
+clock in its messages, so complete existing auctions before switching the
+agents to this protocol. For the RAS frontend, deploy the matching ShortTermRAS
+revision together with its OSS base image.
+
+Check that the configured REST service publishes equipment
+`throughput_capacity` in `/site`, or configure equipment-specific
+`EQUIPMENT_TPH` overrides in the STP context for equipment that lacks a
+known order length and operation speed. A processing duration error is
+reported in the auction log and stops that auction.

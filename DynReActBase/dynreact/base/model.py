@@ -207,6 +207,8 @@ class Material(Model, Generic[PROPERTIES]):
     "Reference to the currently associated equipment (upcoming or active processing)"
     current_storage: str | None = None
     "Note: this field is only relevant for short-term planning. The mid-term planning is based on current_equipment only."
+    storage_location: str|None = None
+    "Optional more detailed specifier of the location of the material within current_storage"
     current_process: int
     "Process id, cf. field Process#process_ids"
     current_process_name: str|None = None
@@ -247,7 +249,7 @@ class Order(Model, Generic[MATERIAL_PROPERTIES], arbitrary_types_allowed=True):
     "Number of units in this order"
     quality_locks: int = 0
     "Number of units with quality locks in this order"
-    locations: Mapping[str, int]|None = None
+    locations: Mapping[str, int]|None = None  # TODO is this really required?
     "Keys: hall/storage location ids, values: material units count"
     material_classes: Mapping[str, str] = {}
     "Keys: material category id, values: material class ids"

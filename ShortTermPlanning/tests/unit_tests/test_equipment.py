@@ -5,13 +5,15 @@ The tests cover the helpers and the handlers of
 
 The auction protocol these tests protect:
 
-* On ``START`` the equipment invites every material of the auction to bid.
+* On ``START`` the equipment invites every material of the auction to bid, except those that
+  answered ``DECLINE`` before.
 * Each ``COUNTERBID`` becomes a bid whose profit is the offered price minus the production cost.
 * After ``COUNTERBID_WAIT`` seconds without new bids, the best bid is asked for confirmation, one
   material at a time. With no bids left, the equipment announces its end to the LOG and ends.
 * A confirmed material closes the round: the equipment tells the LOG with ``ROUNDEND`` and bids again
   when the LOG sends ``NEXTROUND``. Reaching the target tonnage ends it.
 """
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -236,6 +238,15 @@ def test_assigned_removes_the_material_from_the_open_bids(equipment: Equipment) 
     equipment.bids = [{"material": "m1"}, {"material": "m2"}]
     equipment.handle_assigned_action({"payload": {"id": "m1"}})
     assert [bid["material"] for bid in equipment.bids] == ["m2"]
+
+
+def test_materials_that_declined_are_not_invited_again(equipment: Equipment, sent: MagicMock) -> None:
+    declined = f"MATERIAL:{TOPIC}:1.5"
+    equipment.handle_decline_action({"payload": {"id": declined, "reason": "preserve_assigned"}})
+    equipment.handle_start_action({"topic": TOPIC, "payload": {"round": 1}})
+    dest = sent.call_args.kwargs["dest"]
+    assert not re.fullmatch(dest, declined)
+    assert re.fullmatch(dest, f"MATERIAL:{TOPIC}:1") and re.fullmatch(dest, f"MATERIAL:{TOPIC}:1.55")
 
 
 # ---------------------------------------------------------------- NEXTROUND

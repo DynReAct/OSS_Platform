@@ -8,6 +8,7 @@ Version History:
 - 1.2 (2024-12-14): Updates from JOM Cosmetics to name equipment instead of resource
 """
 
+import re
 import time
 from typing import Any, cast
 from datetime import datetime, timedelta, timezone
@@ -189,7 +190,7 @@ class Equipment(Agent):
             'CREATE': self.handle_create_action, 'START': self.handle_start_action,
             'COUNTERBID': self.handle_counterbid_action, 'ASKCONFIRM': self.handle_askconfirm_action,
             'CONFIRM': self.handle_confirm_action, 'ASSIGNED': self.handle_assigned_action,
-            'NEXTROUND': self.handle_nextround_action
+            'NEXTROUND': self.handle_nextround_action, 'DECLINE': self.handle_decline_action
         })
         
         if manager:
@@ -204,6 +205,7 @@ class Equipment(Agent):
         self.bids = []
         self.last_bid_time = None
         self.bid_to_confirm = dict()
+        self.declined = set()
         self.previous_price = None
 
         self.auction_start_time = parse_start_time(start_time)
@@ -405,12 +407,16 @@ class Equipment(Agent):
             previous_price=previous_price,
         )
 
+        # Materials that declined this equipment are left out of the invitation.
+        dest = "MATERIAL:" + topic + ":.*"
+        if self.declined:
+            dest = f"(?!(?:{'|'.join(map(re.escape, sorted(self.declined)))})$){dest}"
         sendmsgtopic(
             producer=self.producer,
             tsend=topic,
             topic=topic,
             source=self.agent,
-            dest="MATERIAL:" + topic + ":.*",
+            dest=dest,
             action="BID",
             payload=bid_payload,
             vb=self.verbose
@@ -582,6 +588,21 @@ class Equipment(Agent):
                 "0f906ad0-5526-45de-8a51-bc43a2a5c19d"
             )
         return self.move_to_next_round(material_params=material_params)
+
+    def handle_decline_action(self, dctmsg: dict) -> str:
+        """
+        Handles the DECLINE action. The material only bids to the equipment it is assigned to, so it is
+        not invited to bid again in the next rounds.
+
+        :param dict dctmsg: Message dictionary
+        :return: Status of the handling
+        :rtype: str
+        """
+        material = dctmsg['payload']['id']
+        self.declined.add(material)
+        if self.verbose > 1:
+            self.write_log(f"The material {material} declined to bid, it is not invited again.", "c4e7a1d2-5b38-4f90-8e6a-1d2b3c4f5a6e")
+        return 'CONTINUE'
 
     def handle_assigned_action(self, dctmsg: dict) -> str:
         """

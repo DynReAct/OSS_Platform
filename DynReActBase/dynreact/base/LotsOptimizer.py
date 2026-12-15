@@ -116,7 +116,8 @@ class LotsOptimizer(Generic[P]):
                  history: list[ObjectiveFunction] | None = None,
                  parameters: dict[str, Any]|None = None,
                  performance_models: list[PlantPerformanceModel]|None = None,
-                 orders_custom_priority: dict[str, int]|None = None,
+                 orders_custom_priority: Mapping[str, int]|None = None,
+                 orders_custom_due_dates: Mapping[str, datetime]|None = None,
                  forced_orders: list[str] | None = None,
                  # TODO if this is set, then a corresponding initial solution should be provided(?)
                  base_lots: dict[int, Lot] | None = None,  # Keys: equipment id; used to extend existing lots
@@ -533,6 +534,7 @@ class LotsOptimizationAlgo:
                         parameters: dict[str, Any] | None = None,
                         include_inactive_lots: bool = False,
                         orders_custom_priority: dict[str, int] | None = None,
+                        orders_custom_due_dates: Mapping[str, datetime]|None = None,
                         forced_orders: list[str] | None = None,
                         base_lots: dict[int, Lot] | None = None,  # if this is set, then orders will be appended to those lots instead of creating new ones
                         ) -> LotsOptimizer:
@@ -546,7 +548,7 @@ class LotsOptimizationAlgo:
                 targets = targets0
         instance = self._create_instance_internal(process, snapshot, targets, cost_provider, initial_solution, min_due_date=min_due_date,
                                               best_solution=best_solution, history=history, parameters=parameters, performance_models=performance_models,
-                                              orders_custom_priority=orders_custom_priority, forced_orders=forced_orders, base_lots=base_lots,
+                                              orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, forced_orders=forced_orders, base_lots=base_lots,
                                               temporary_restrictions=self._temporary_restrictions, shifts=shifts)
         if process not in self._stats:
             self._stats[process] = OptimizationStatistics(process=process)
@@ -565,16 +567,18 @@ class LotsOptimizationAlgo:
     def _create_instance_internal(self, process: str, snapshot: Snapshot, targets: ProductionTargets,
                                   cost_provider: CostProvider, initial_solution: ProductionPlanning, min_due_date: datetime|None = None,
                                   # the next two are for initialization from a previous optimization run
-                                  best_solution: ProductionPlanning[P] | None = None, history: list[ObjectiveFunction] | None = None,
+                                  best_solution: ProductionPlanning[P] | None = None, history: Sequence[ObjectiveFunction] | None = None,
                                   performance_models: list[PlantPerformanceModel] | None = None,
-                                  parameters: dict[str, Any] | None = None,
-                                  orders_custom_priority: dict[str, int] | None = None,
+                                  parameters: Mapping[str, Any] | None = None,
+                                  orders_custom_priority: Mapping[str, int] | None = None,
+                                  orders_custom_due_dates: Mapping[str, datetime]|None = None,
                                   forced_orders: list[str] | None = None,
                                   base_lots: dict[int, Lot] | None = None,
                                   temporary_restrictions: TemporaryRestrictionsProvider|None = None,
-                                  shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None
+                                  shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None,
+                                  **kwargs
                                   ) -> LotsOptimizer:
-        raise Exception("not implemented")
+        raise NotImplementedError
 
     def stats(self) -> dict[str, OptimizationStatistics]:
         return {p: stats.model_copy(deep=True) for p, stats in self._stats.items()}

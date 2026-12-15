@@ -370,6 +370,8 @@ class PlanningData(Model):
     min_due_date: datetime|None = None
     assigned_priority: int = 0
     "sum priority of assigned orders"
+    due_date_delay: timedelta = timedelta()  # Currently only tracked in global ProductionPlanning object (for the whole process stage)
+    #"Aggregated delay over all orders"
 
 
 P = TypeVar("P", bound=PlanningData)
@@ -396,6 +398,8 @@ class EquipmentStatus(Model, Generic[P]):
     "Estimated processing start time for current order or material"
     current_end_time: datetime|None = None
     "Estimated processing end time after current order or material"
+    max_end_time: datetime|None = None
+    ""
     # @deprecated
     current: str|None = Field(None, deprecated=True)
     # @deprecated
@@ -450,6 +454,8 @@ class ObjectiveFunction(Model, extra="allow"):
     "Penalty for order priority"
     assignment_costs: float|None = None
     "Costs for unfavourable order to equipment assignments (see CostProvider.assignment_costs())"
+    due_date_missed: float|None = None
+    "Costs for missed due dates"
 
 
     @model_validator(mode="after")
@@ -524,6 +530,8 @@ class ProductionPlanning(Model, Generic[P]):
     hierarchical structure is needed. Special key \"_sum\" represents the total/aggregated value."""
     total_priority: int = 0
     "Sum priority orders"
+    total_delay: timedelta = timedelta()
+    "Due dates exceeded"
     previous_orders: dict[int, str] | None = None
     "Initial conditions for the optimization"
     lots: Mapping[int, Sequence[Lot]]|None = None

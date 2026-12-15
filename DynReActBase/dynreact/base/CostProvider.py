@@ -40,7 +40,7 @@ class CostProvider:
         Returns:
             the virtual transition costs associated to the order-to-order transition
         """
-        raise Exception("not implemented")
+        raise NotImplementedError
 
     def assignment_costs(self, equipment: Equipment, order: Order) -> float:
         """
@@ -64,9 +64,10 @@ class CostProvider:
         """
         return 0
 
-    def evaluate_order_assignments(self, process: str, assignments: dict[str, OrderAssignment], targets: ProductionTargets,
-                                   snapshot: Snapshot, total_priority: int|None = None, orders_custom_priority: dict[str, int]|None=None,
-                                   previous_orders: dict[int, str]|None = None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None) -> ProductionPlanning:
+    def evaluate_order_assignments(self, process: str, assignments: Mapping[str, OrderAssignment], targets: ProductionTargets,
+                                   snapshot: Snapshot, total_priority: int|None = None, 
+                                   orders_custom_priority: Mapping[str, int]|None=None, orders_custom_due_dates: Mapping[str, datetime]|None = None,
+                                   previous_orders: Mapping[int, str]|None = None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None, **kwargs) -> ProductionPlanning:
         """
 
         Parameters:
@@ -82,15 +83,27 @@ class CostProvider:
         track_structure: bool = targets.material_weights is not None and len(targets.material_weights) > 0
         target_structure = targets.material_weights if track_structure else None
         main_category: MaterialCategory|None = ModelUtils.main_category_for_targets(targets.material_weights, self._site.material_categories) if track_structure else None
+        order_assignments = {o: ass for o, ass in assignments.items() if ass.equipment in plant_ids}
+        unassigned = {o: ass for o, ass in assignments.items() if ass.equipment < 0}
+        order_assignments.update(unassigned)
+        lots, order_times = ModelUtils.lots_for_assignments(plants, snapshot, order_assignments, targets.period[0], previous_orders=previous_orders, shifts=shifts, lots_active=True)  # XXX why active?
         status: dict[int, EquipmentStatus] = \
             {plant.id: self.evaluate_equipment_assignments(targets.target_weight.get(plant.id, EquipmentProduction(equipment=plant.id, total_weight=0.0)),
                                                 process, assignments, snapshot, targets.period, track_structure=track_structure,
                                                 main_category=main_category.id if main_category is not None else None,
-                                                orders_custom_priority=orders_custom_priority,
-                                                previous_order=previous_orders.get(plant.id) if previous_orders is not None else None) for plant in plants.values()}
-        order_assignments = {o: ass for o, ass in assignments.items() if ass.equipment in plant_ids}
-        unassigned = {o: ass for o, ass in assignments.items() if ass.equipment < 0}
-        order_assignments.update(unassigned)
+                                                orders_custom_priority=orders_custom_priority, order_times=order_times,
+                                                previous_order=previous_orders.get(plant.id) if previous_orders is not None else None, **kwargs) for plant in plants.values()}
+        optimization_end: datetime = max([targets.period[1]] + [e for s, e in order_times.values()])
+        total_delay = None
+        if shifts is not None:
+            total_delay = sum([s.planning.due_date_delay for s in status.values()], start=timedelta())
+            for empty_ass in unassigned.values():
+                o_id = empty_ass.order
+                due_date = orders_custom_due_dates[o_id] if orders_custom_due_dates is not None and o_id in orders_custom_due_dates else snapshot.get_order(o_id, do_raise=True).due_date
+                if due_date is not None and due_date < optimization_end:
+                    if due_date < targets.period[0]:  # avoid super large impact of very old dates or maybe even erroneous data
+                        due_date = targets.period[0]
+                    total_delay += optimization_end - due_date
         # calc total prio only first time
         if total_priority is None:
             total_priority = 0
@@ -102,18 +115,20 @@ class CostProvider:
                     total_priority += my_prio
             else:
                 total_priority = sum(snapshot.get_order(order_id, do_raise=True).priority for order_id in order_assignments)
-        lots = ModelUtils.lots_for_assignments(plants, snapshot, order_assignments, targets.period[0], previous_orders=previous_orders, shifts=shifts, lots_active=True)[0]  # XXX why active?
         return ProductionPlanning(process=process, order_assignments=order_assignments, equipment_status=status,
-                                  target_structure=target_structure, total_priority=total_priority, previous_orders=previous_orders, lots=lots)
+                                  target_structure=target_structure, total_priority=total_priority, total_delay=total_delay, previous_orders=previous_orders, lots=lots)
 
 
     def update_transition_costs(self, plant: Equipment, current: Order, next: Order, status: EquipmentStatus, snapshot: Snapshot,
                                 new_lot: bool, current_material: Material | None = None, next_material: Material | None = None,
-                                orders_custom_priority: dict[str, int]|None=None) -> tuple[EquipmentStatus, ObjectiveFunction]:
+                                orders_custom_priority: dict[str, int]|None=None, 
+                                orders_custom_due_dates: Mapping[str, datetime]|None = None, 
+                                processing_time: tuple[datetime, datetime]|None=None,
+                                **kwargs) -> tuple[EquipmentStatus, ObjectiveFunction]:
         """
         Intended to be called by the lot creation, which first needs to check whether a new lot has to be created
         """
-        raise Exception("not implemented")
+        raise NotImplementedError
 
     # TODO this is meant to be an incremental version of the evaluate_order_assignment method above
     #def transition_costs_stateful(self, plant: Plant, current: Order, next: Order, status: PlantStatus, current_coil: Coil|None = None, next_coil: Coil|None = None) -> tuple[PlantStatus, float]:
@@ -124,12 +139,14 @@ class CostProvider:
     #    """
     #    raise Exception("not implemented")
 
-    def evaluate_equipment_assignments(self, equipment_targets: EquipmentProduction, process: str, assignments: dict[str, OrderAssignment], snapshot: Snapshot,
+    def evaluate_equipment_assignments(self, equipment_targets: EquipmentProduction, process: str, assignments: Mapping[str, OrderAssignment], snapshot: Snapshot,
                                        planning_period: tuple[datetime, datetime], min_due_date: datetime|None=None,
-                                       current_material: list[Material] | None=None,
+                                       current_material: Sequence[Material] | None=None,
                                        track_structure: bool=False, main_category: str|None=None,
-                                       orders_custom_priority: dict[str, int]|None=None,
-                                       previous_order: str|None = None) -> EquipmentStatus:
+                                       orders_custom_priority: Mapping[str, int]|None=None,
+                                       orders_custom_due_dates: Mapping[str, datetime]|None = None,
+                                       order_times: Mapping[str, tuple[datetime, datetime]]|None=None,
+                                       previous_order: str|None = None, **kwargs) -> EquipmentStatus:
         """
         Main function to be implemented in derived class taking into account global status.
         Note that this must set the PlantStatus.planning.target_fct value.
@@ -149,11 +166,11 @@ class CostProvider:
         Returns:
             information about the equipment status, including the objective function value
         """
-        raise Exception("Not implemented")
+        raise NotImplementedError
 
     def objective_function(self, status: EquipmentStatus) -> ObjectiveFunction:
         "Evaluate the target/objective function for a specific plant status"
-        raise Exception("not implemented")
+        raise NotImplementedError
 
     def process_objective_function(self, planning: ProductionPlanning) -> ObjectiveFunction:
         """
@@ -176,6 +193,15 @@ class CostProvider:
             structure_costs = self.structure_costs(planning)
             aggregated.structure_deviation = structure_costs
             aggregated.total_value += structure_costs
+        if planning.total_delay is not None:
+            due_date_costs_weight = self.missed_due_date_costs_parameter()
+            if due_date_costs_weight > 0:
+                already_considered = aggregated.due_date_missed is not None
+                due_date_costs = due_date_costs_weight * planning.total_delay.total_seconds()/24/3600
+                # potentially overriding already existing entry;  => it is nevertheless important to consider it in the inidivual plant evaluation step, for short-circuiting bad configurations
+                delta = due_date_costs if not already_considered else max(0, due_date_costs - already_considered)
+                aggregated.due_date_missed = due_date_costs  
+                aggregated.total_value += delta
         priority_costs = self.priority_costs(planning)
         aggregated.priority_costs = priority_costs
         aggregated.total_value += priority_costs
@@ -279,6 +305,13 @@ class CostProvider:
 
 
     def optimum_possible_costs(self, process: str, num_plants: int):
+        return 0
+
+    def missed_due_date_costs_parameter(self) -> float:
+        """
+        Overwrite with a positive value to enable consideration of due dates in scheduling.
+        This is the virtual costs of one day of delay (missed due date)
+        """
         return 0
 
     def path_dependent_costs(self, process: str) -> bool:

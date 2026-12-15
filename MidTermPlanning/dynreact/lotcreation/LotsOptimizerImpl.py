@@ -27,6 +27,8 @@ from dynreact.lotcreation.globaltsp.GlobalSearchBranchBound import GlobalSearchB
 from dynreact.lotcreation.globaltsp.GoogleOrSolver import GoogleOrSolver
 
 
+# TODO pass order times to evaluate_equipment_assignments() in BestN method  (=> how to retrieve those? => they are determined in assign_lots_internal, but not returned yet)
+# TODO avoid swaps unscheduling orders with due date before planning period end
 class TabuSwap:
 
     def __init__(self, order: str, PlantFrom: int, PlantTo: int, Expiration: int=100):
@@ -54,6 +56,7 @@ class TabuSearch(LotsOptimizer):
                  parameters: dict[str, Any] | None = None,
                  performance_models: list[PlantPerformanceModel] | None = None,
                  orders_custom_priority: dict[str, int] | None = None,
+                 orders_custom_due_dates: Mapping[str, datetime]|None = None,
                  forced_orders:  list[str]|None = None,
                  base_lots: list[Lot]|None = None,
                  params: TabuParams|None=None,
@@ -63,7 +66,7 @@ class TabuSearch(LotsOptimizer):
                  ):
         super().__init__(site, process, costs, snapshot, targets, initial_solution, min_due_date=min_due_date,
                          best_solution=best_solution, history=history, parameters=parameters, performance_models=performance_models,
-                         orders_custom_priority=orders_custom_priority, forced_orders=forced_orders, base_lots=base_lots,
+                         orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, forced_orders=forced_orders, base_lots=base_lots,
                          temporary_restrictions=temporary_restrictions, shifts=shifts, **kwargs)
         self._params: TabuParams = params if params is not None else TabuParams()
         self._performance_restrictions: list[PerformanceEstimation]|None = None
@@ -72,11 +75,12 @@ class TabuSearch(LotsOptimizer):
         self._order_priorities = None if self._orders is None else {o.id: o.priority for o in self._orders.values()}
         if orders_custom_priority is not None:
             self._order_priorities.update(orders_custom_priority)
+        self._orders_custom_due_dates = orders_custom_due_dates
         self._initialized: bool = False
         self._tabu_list: set[TabuSwap] = set()
         self._allocator: LotsAllocator = LotsAllocator(process, self._plants, self._orders, self._snapshot, self._costs,
                                               self._targets, self._params, self._total_priority, self._forbidden_assignments, self._forced_orders, self._previous_orders,
-                                              self._base_lots, self._base_lot_weights,  self._base_assignments, self._main_category,self._orders_custom_priority,
+                                              self._base_lots, self._base_lot_weights,  self._base_assignments, self._main_category, self._orders_custom_priority, self._orders_custom_due_dates,
                                               self._shifts, self._equipment_start_times)
         # the three below are needed for reshuffling only and will be initialized lazily
         self._allowed_equipment_by_order: dict[str, list[int]]|None = None
@@ -138,7 +142,8 @@ class TabuSearch(LotsOptimizer):
             best_is_current: bool = self._state.best_solution == self._state.current_solution
             new_assignments = {o: ass for o, ass in self._state.current_solution.order_assignments.items() if o in initial_plant_assignments}
             planning = self._costs.evaluate_order_assignments(self._process, new_assignments, targets=self._targets, snapshot=self._snapshot,
-                                                            total_priority=self._total_priority, previous_orders=self._previous_orders)
+                                                            orders_custom_due_dates=self._orders_custom_due_dates, orders_custom_priority=self._orders_custom_priority,
+                                                            total_priority=self._total_priority, previous_orders=self._previous_orders, shifts=self._shifts)
             objective: ObjectiveFunction = self._costs.process_objective_function(planning)
             self._state.current_solution = planning
             self._state.current_object_value = objective
@@ -549,7 +554,7 @@ class LotsAllocator:
     def __init__(self, process: str, plants: dict[int, Equipment], orders: dict[str, Order]|None, snapshot: Snapshot, costs: CostProvider,
                     targets: ProductionTargets, params: TabuParams, total_priority: int|None, forbidden_assignments: dict[str, list[int]],
                     forced_orders: list[str]|None, previous_orders: dict[int, str]|None, base_lots: dict[int, Lot]|None, base_lot_weights: dict[int, float]|None,
-                    base_assignments: dict[str, OrderAssignment]|None, main_category: str|None, orders_custom_priority: dict[str, int] | None,
+                    base_assignments: dict[str, OrderAssignment]|None, main_category: str|None, orders_custom_priority: dict[str, int] | None, orders_custom_due_dates: Mapping[str, datetime]|None,
                     shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None, equipment_start_times: Mapping[int, datetime]):
         self._process = process
         self._plants = plants
@@ -567,6 +572,7 @@ class LotsAllocator:
         self._base_assignments = base_assignments
         self._main_category = main_category
         self._orders_custom_priority = orders_custom_priority
+        self._orders_custom_due_dates = orders_custom_due_dates
         self._equipment_start_times: Mapping[int, datetime] = equipment_start_times
         # keys: equipment id; material class id
         self._mat_throughput: Mapping[int, Mapping[str, float]] = {p.id: p.material_throughput for p in plants.values() if p.material_throughput is not None}
@@ -662,21 +668,25 @@ class LotsAllocator:
                 # TODO what if frac < 1?
             if len(route) == 0:
                 oid = next_order.id
-                assignments = {oid: OrderAssignment(order=oid, equipment=plant_id, lot=dummy_lot, lot_idx=1)}
+                assignments = {oid: OrderAssignment(order=oid, equipment=plant_id, lot=dummy_lot, lot_idx=1)}  # XXX 1-based?
                 assignments.update({o.id: OrderAssignment(order=o.id, equipment=-1, lot="", lot_idx=-1) for o in orders if o.id != oid})
-                status = self._costs.evaluate_equipment_assignments(plant_targets, self._process, assignments, snapshot, self._targets.period,
-                                                                    previous_order=prev_order, orders_custom_priority=self._orders_custom_priority)
-                if end is not None:  # TODO update also objective function
+                order_times = {next_order.id: (start, end)} if start is not None and end is not None else None
+                status = self._costs.evaluate_equipment_assignments(plant_targets, self._process, assignments, snapshot, self._targets.period, order_times=order_times,
+                                                        previous_order=prev_order, orders_custom_priority=self._orders_custom_priority, orders_custom_due_dates=self._orders_custom_due_dates)
+                if end is not None:  # TODO update also objective function (?)  # FIXME remove => should move into evaluate_equipment_assignments
                     status.current_start_time = start
                     status.current_end_time = end
                 return status, costs.objective_function(status)
             current: Order = orders[route[-1]]
             next_o: Order = orders[next_item]
             new_lot: bool = len(route) == 0 or self.create_new_lot_costs_based(transition_costs[route[-1], next_item])
-            new_status, new_obj = self._costs.update_transition_costs(plant, current, next_o, status[0], snapshot, new_lot=new_lot, orders_custom_priority=self._orders_custom_priority)
-            if end is not None:  # TODO update also objective function
-                new_status.current_start_time = start
-                new_status.current_end_time = end
+            # TODO at this point we have no information whatsoever about lots timing => this is a problem for due_date evaluation.
+            # => why not store the current planning horizon in status? Would solve this issue. 
+            # Already defined => rather pass start, end to update_transition_costs? And order_times to evaluate_equipment_assignments? 
+            # (evaluate_order_assignments gets shifts => can also pass order_times to evaluate_equipment_assignments)
+            processing_time = (start, end) if start is not None and end is not None else None
+            new_status, new_obj = self._costs.update_transition_costs(plant, current, next_o, status[0], snapshot, new_lot=new_lot, processing_time=processing_time,
+                                                                      orders_custom_priority=self._orders_custom_priority, orders_custom_due_dates=self._orders_custom_due_dates)
             return new_status, new_obj
 
         def eval_costs(status: tuple[EquipmentStatus, ObjectiveFunction], is_final: bool) -> float:
@@ -778,9 +788,9 @@ class LotsAllocator:
         elif bound_factor < 0:
             bound_factor = 0
 
-        def global_costs(route: tuple[int, ...], trans_costs: float) -> float:   # TODO avoid recalculating transition costs?
+        def global_costs(route: tuple[int, ...]) -> float:   # TODO avoid recalculating transition costs?
             assignments = {orders[idx].id: OrderAssignment(equipment=plant_id, order=orders[idx].id, lot=dummy_lot, lot_idx=counter+1) for counter, idx in enumerate(route)}
-            # TODO consider other keyword parameters, such as priorities
+            # TODO consider other keyword parameters, such as priorities,
             status: EquipmentStatus = self._costs.evaluate_equipment_assignments(plant_targets, self._process, assignments, self._snapshot, self._targets.period,
                                                                     previous_order=self._previous_orders.get(plant_id) if self._previous_orders is not None else None)
             result = costs.objective_function(status).total_value
@@ -918,7 +928,8 @@ class LotsAllocator:
             if order not in new_assignments:
                 new_assignments[order] = OrderAssignment(equipment=-1, order=order, lot="", lot_idx=-1)
         new_planning: ProductionPlanning = self._costs.evaluate_order_assignments(self._process, new_assignments, self._targets, self._snapshot,
-                                                        total_priority=self._total_priority, previous_orders=self._previous_orders)
+                                                        orders_custom_priority=self._orders_custom_priority, orders_custom_due_dates=self._orders_custom_due_dates,
+                                                        total_priority=self._total_priority, previous_orders=self._previous_orders, shifts=self._shifts)
         return new_planning
 
     @staticmethod
@@ -985,15 +996,17 @@ class TabuAlgorithm(LotsOptimizationAlgo):
                                   performance_models: list[PlantPerformanceModel] | None = None,
                                   parameters: dict[str, Any] | None = None,
                                   orders_custom_priority: dict[str, int] | None = None,
+                                  orders_custom_due_dates: Mapping[str, datetime]|None = None,
                                   forced_orders: list[str] | None = None,
                                   base_lots: dict[int, Lot] | None = None,
                                   temporary_restrictions: TemporaryRestrictionsProvider|None= None,
-                                  shifts: Mapping[int, Sequence[PlannedWorkingShift]] | None = None
+                                  shifts: Mapping[int, Sequence[PlannedWorkingShift]] | None = None,
+                                  **kwargs
                                   ) -> TabuSearch:
         return TabuSearch(self._site, process, costs, snapshot, targets, initial_solution=initial_solution, min_due_date=min_due_date,
                           best_solution=best_solution, history=history, parameters=parameters, performance_models=performance_models,
-                          orders_custom_priority=orders_custom_priority, forced_orders=forced_orders, base_lots=base_lots, params=self._params,
-                          temporary_restrictions=temporary_restrictions, shifts=shifts)
+                          orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, forced_orders=forced_orders, base_lots=base_lots, params=self._params,
+                          temporary_restrictions=temporary_restrictions, shifts=shifts, **kwargs)
 
     def set_params(self, params: TabuParams):
         self._params = params
@@ -1021,6 +1034,7 @@ class CTabuWorker:
         planning = self.planning
         main_category: str|None = self.tabu_search._main_category
         orders_custom_priority: dict[str, int] | None = self.tabu_search._orders_custom_priority
+        orders_custom_due_dates: Mapping[str, datetime]|None = self.tabu_search._orders_custom_due_dates
 
         best_swap: TabuSwap = None
         best_solution: ProductionPlanning = None
@@ -1061,8 +1075,10 @@ class CTabuWorker:
                 for plant in list(plant_status.keys()):
                     equipment_targets = targets.target_weight.get(plant, EquipmentProduction(equipment=plant, total_weight=0.0))
                     start_order = previous_orders.get(plant) if previous_orders is not None else None
+                    # TODO order times
                     new_status: EquipmentStatus = costs.evaluate_equipment_assignments(equipment_targets, planning.process, new_assignments, snapshot, targets.period,
-                                track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, previous_order=start_order)
+                                track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, 
+                                orders_custom_due_dates=orders_custom_due_dates, previous_order=start_order)
                     plant_status[plant] = new_status
             else:
                 if swp.PlantFrom >= 0:
@@ -1075,8 +1091,10 @@ class CTabuWorker:
                                 affected_orders.remove(order_id)
                     equipment_targets = targets.target_weight.get(swp.PlantFrom, EquipmentProduction(equipment=swp.PlantFrom, total_weight=0.0))
                     start_order = previous_orders.get(swp.PlantFrom) if previous_orders is not None else None
+                    # TODO order times
                     new_status: EquipmentStatus = costs.evaluate_equipment_assignments(equipment_targets, planning.process, new_assignments, snapshot, targets.period,
-                                    track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, previous_order =start_order)
+                                    track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, 
+                                    orders_custom_due_dates=orders_custom_due_dates, previous_order =start_order)
                     plant_status[swp.PlantFrom] = new_status
                 if swp.PlantTo >= 0:
                     plant_status[swp.PlantTo] = None
@@ -1088,8 +1106,10 @@ class CTabuWorker:
                                 affected_orders.remove(order_id)
                     equipment_targets = targets.target_weight.get(swp.PlantTo, EquipmentProduction(equipment=swp.PlantTo, total_weight=0.0))
                     start_order = previous_orders.get(swp.PlantTo) if previous_orders is not None else None
+                    # TODO order times
                     new_status: EquipmentStatus = costs.evaluate_equipment_assignments(equipment_targets, planning.process,new_assignments, snapshot, targets.period,
-                                   track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, previous_order =start_order)
+                                   track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, 
+                                   orders_custom_due_dates=orders_custom_due_dates, previous_order =start_order)
                     plant_status[swp.PlantTo] = new_status
                 # reappend unassigned
                 for order_id in affected_orders:
@@ -1107,6 +1127,7 @@ class CTabuWorker:
                 new_lots.pop(swp.PlantTo, None)
                 new_lots.pop(swp.PlantFrom, None)
                 new_lots.update(new_assigned_lots)
+            # TODO total delay
             planning_candidate = ProductionPlanning(process=planning.process, order_assignments=new_assignments,
                                equipment_status=plant_status, target_structure=targets.material_weights,
                                total_priority=planning.total_priority, previous_orders=previous_orders, lots=new_lots)
@@ -1157,7 +1178,8 @@ class CTabuWorker:
                 #    plant_status[p] = new_status
                 assignments.update({o: OrderAssignment(order=o, equipment=-1, lot="", lot_idx=-1) for o in planning.order_assignments.keys() if o not in assignments})
                 new_sol = costs.evaluate_order_assignments(planning.process, assignments, targets, snapshot, total_priority=planning.total_priority,
-                                                 orders_custom_priority=orders_custom_priority, previous_orders=previous_orders, shifts=self.tabu_search._shifts)
+                                                 orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, 
+                                                 previous_orders=previous_orders, shifts=self.tabu_search._shifts)
                 #new_sol = ProductionPlanning(process=planning.process, order_assignments=assignments, equipment_status=plant_status, target_structure=targets.material_weights,
                 #                                        total_priority=planning.total_priority, previous_orders=previous_orders)
                 total_objectives = costs.process_objective_function(new_sol)
@@ -1169,6 +1191,7 @@ class CTabuWorker:
             set_later = True
             best_solution.lots = ModelUtils.lots_for_assignments(plants, snapshot, best_solution.order_assignments, targets.period[0],
                                                         previous_orders=previous_orders, shifts=self.tabu_search._shifts)[0]
+            # TODO update solution and objective according to due_date_delay
         return best_swap, best_solution, best_objective
 
     # TODO time evaluation => ?
@@ -1180,6 +1203,7 @@ class CTabuWorker:
         planning = self.planning
         main_category: str | None = self.tabu_search._main_category
         orders_custom_priority: dict[str, int] | None = self.tabu_search._orders_custom_priority
+        orders_custom_due_dates=self._orders_custom_due_dates
         track_structure: bool = targets.material_weights is not None
         orders: dict[str, Order] = self.tabu_search._orders
         # here we do not solve the TSP for time budget reasons; instead a simplistic heuristic method is used
@@ -1234,8 +1258,10 @@ class CTabuWorker:
                         lot_idx = 1
                     new_assignments[swap.Order] = OrderAssignment(order=swap.Order, equipment=target_plant, lot="LC_" + plant.name_short + "." + f"{lot_count:02d}", lot_idx=lot_idx)
             equipment_targets = targets.target_weight.get(target_plant, EquipmentProduction(equipment=target_plant, total_weight=0.0))
+            # TODO order times
             new_status: EquipmentStatus = costs.evaluate_equipment_assignments(equipment_targets, planning.process, new_assignments, snapshot, targets.period,
-                            track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, previous_order =start_order)
+                            track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, 
+                            orders_custom_due_dates=orders_custom_due_dates, previous_order =start_order)
             plant_status[target_plant] = new_status
             all_assignments.update(new_assignments)
         if source_plant >= 0:  # TODO we simply remove the old order without reshuffling the other orders => ?
@@ -1263,8 +1289,10 @@ class CTabuWorker:
                     lot_idx += 1
             equipment_targets = targets.target_weight.get(source_plant, EquipmentProduction(equipment=source_plant, total_weight=0.0))
             start_order = previous_orders.get(source_plant) if previous_orders is not None else None
+            # TODO order times
             new_status: EquipmentStatus = costs.evaluate_equipment_assignments(equipment_targets, planning.process, new_assignments, snapshot, targets.period,
-                            track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, previous_order =start_order)
+                            track_structure=track_structure, main_category=main_category, orders_custom_priority=orders_custom_priority, 
+                            orders_custom_due_dates=orders_custom_due_dates, previous_order =start_order)
             plant_status[source_plant] = new_status
             all_assignments.update(new_assignments)
         all_assignments.update({o: ass for o, ass in old_assignments.items() if ass.equipment < 0 and o != swap.Order})
@@ -1272,6 +1300,7 @@ class CTabuWorker:
             all_assignments[swap.Order] = OrderAssignment(order=swap.Order, equipment=-1, lot="", lot_idx=-1)
         lots = ModelUtils.lots_for_assignments(self.tabu_search._plants, self.tabu_search._snapshot, all_assignments, targets.period[0], previous_orders=previous_orders,
                                                shifts=self.tabu_search._shifts)[0]
+        # TODO total delay
         planning_candidate = ProductionPlanning(process=planning.process, order_assignments=all_assignments, equipment_status=plant_status, target_structure=targets.material_weights,
                                                 total_priority=planning.total_priority, previous_orders=previous_orders, lots=lots)
         total_objectives = costs.process_objective_function(planning_candidate)

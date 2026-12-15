@@ -5,8 +5,8 @@ numpy>=2.1.2, <3
 # Excel files reading/writing
 #openpyxl>=3.1.2,<4
 # Google tools for linear and mixed integer linear programming and other stuff
-ortools>=9.11.4210,<10
-pandas>=2.2.3, <3
+ortools>=9.11.4210,<11
+pandas>=2.2.3, <4
 pydantic>=2.7, <3
 python-dotenv>=1, <2
 

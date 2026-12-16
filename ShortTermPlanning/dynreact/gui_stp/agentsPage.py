@@ -7,17 +7,18 @@ Page responsible to present the UI into the global solution
 
 from typing import Any, cast
 from enum import Enum
-import dash, json, time, string, random, hashlib, datetime
+import dash, json, time, string, random, datetime
 import dash_ag_grid as dash_ag
 import pandas as pd
 from confluent_kafka import KafkaError, Message, Producer
 from confluent_kafka.admin import AdminClient
 from dash import html, dcc, ctx, Input, Output, State
-from jsonpath_ng.ext import parse
+from pydantic import BaseModel
 from dynreact.auction.auction import Auction, JobStatus
 
 from dynreact.gui_stp.agents_state import AgentsState
 from dynreact.app import state
+from dynreact.base.model import Material, Snapshot
 from dynreact.gui.dash_app import app
 from dynreact.shortterm.common import KeySearch, delete_topics, create_callback_consumer
 from dynreact.shortterm.short_term_planning import (
@@ -26,15 +27,76 @@ from dynreact.shortterm.short_term_planning import (
     genauction,
     ask_results,
     normalize_auction_results,
-    oss_auction_material_weights,
 )
 from dynreact.gui.localization import Localization
 from dynreact.gui.pages.session_state import language
-from dash import ALL
+from dash import ALL, MATCH
 
 DISPLAY_FLEX = {"display": "flex"}
 DISPLAY_BLOCK = {"display": "block"}
 NO_DISPLAY = {"display": "none"}
+
+HEADER_STYLE = {
+    "display": "inline-flex",
+    "backgroundColor": "#f1f3f4",
+    "borderRadius": "8px",
+    "padding": "4px",
+    "border": "1px solid #e0e0e0",
+    "marginBottom": "1em",
+    "flexWrap": "wrap"
+}
+
+BODY_STYLE = {
+    "border": "1px solid #e0e0e0",
+    "borderRadius": "8px",
+    "minHeight": "4em",
+    "padding": "1.5em",
+    "backgroundColor": "white"
+}
+
+BASE_BTN_STYLE = {
+    "backgroundColor": "transparent",
+    "color": "#5f6368",
+    "border": "none",
+    "borderRadius": "6px",
+    "fontSize": "1em",
+    "padding": "0.5em 1.5em",
+    "margin": "0",
+    "transition": "all 0.2s ease-in-out",
+    "cursor": "pointer"
+}
+
+ACTIVE_BTN_STYLE = {
+    **BASE_BTN_STYLE,
+    "backgroundColor": "#ffffff",
+    "color": "#000000",
+    "fontWeight": "600",
+    "boxShadow": "0 1px 3px rgba(0,0,0,0.15)"
+}
+
+NUMBER_FILTER = "agNumberColumnFilter"
+
+# Columns shown for every site; the properties of the snapshot are added after them.
+BASE_COLUMNS = {
+    "Orders": [
+        {"field": "id", "headerName": "Order"},
+        {"field": "weight", "headerName": "Weight here (t)", "filter": NUMBER_FILTER},
+        {"field": "target_weight", "headerName": "Order Weight (t)", "filter": NUMBER_FILTER},
+        {"field": "due_date", "headerName": "Due Date", "filter": "agDateColumnFilter"},
+        {"field": "priority", "headerName": "Priority", "filter": NUMBER_FILTER},
+        {"field": "allowed_equipment", "headerName": "Allowed Equipment"},
+        {"field": "lot_start_time", "headerName": "Lot Start"},
+        {"field": "lot_end_time", "headerName": "Lot End"},
+        {"field": "uncomplete_order", "headerName": "Uncomplete Order"},
+    ],
+    "Materials": [
+        {"field": "id", "headerName": "Material"},
+        {"field": "order", "headerName": "Order"},
+        {"field": "weight", "headerName": "Weight (t)", "filter": NUMBER_FILTER},
+        {"field": "lot_start_time", "headerName": "Lot Start"},
+        {"field": "lot_end_time", "headerName": "Lot End"},
+    ],
+}
 
 translations_key = "agp"
 
@@ -80,13 +142,12 @@ def _filter_results_to_selected_equipment(results: dict[str, Any], selected_equi
     return {names[str(equipment)]: jobs for equipment, jobs in results.items() if str(equipment) in names}
 
 
-EXTERNAL_PERF_URL = KeySearch.search_for_value("PERF_URL")
+def _new_auction() -> Auction:
+    """Return an empty auction for the current snapshot and site equipment."""
+    current, res_lst, _ = _get_page_context()
+    return Auction(all_equip=res_lst, equip=[],
+                   snapshot=cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z") if current is not None else "")
 
-# Recovering the last snapshot selected as well as Site related plants
-current  = state.get_snapshot_provider().current_snapshot_id()
-res_lst  = [j.name_short for j in  state.get_site().get_process_all_equipment()]
-
-snapshot = state.get_snapshot(current)
 
 KAFKA_IP = KeySearch.search_for_value("KAFKA_IP")
 TOPIC_GEN = KeySearch.search_for_value("TOPIC_GEN")
@@ -166,35 +227,6 @@ def sleep(seconds: float, producer: Producer, verbose: int) -> None:
         )
     time.sleep(seconds)
 
-def flatten_jobs_and_transform(jobs: Any, columns: Any) -> Any:
-    """
-    Generates a dict that matches the expected type of AgGrid
-
-    :param jobs: Array of results(dict) with job information.
-    :param columns: Desired column to include information about.
-
-    :return: Processed job JSON.
-    :rtype: dict
-    """
-    flatten_jobs = []
-    for record in jobs:
-        flattened = {}
-        for col in columns:
-            path = col.get("path")
-            identifier = col.get("field")
-            if path and identifier:
-                expr = parse(f'$.{path}')
-                match = expr.find(record)
-                value = match[0].value if match else None
-
-                # Backward compatibility for old mappings that still expect job_id.
-                if value is None and path == "job_id":
-                    value = record.get("id")
-
-                flattened[identifier] = value
-        flatten_jobs.append(flattened)
-    return flatten_jobs
-
 def random_letters(length: int) -> Any:
     """
     Generates a random letter identifier.
@@ -206,9 +238,50 @@ def random_letters(length: int) -> Any:
     """
     return ''.join(random.choices(string.ascii_lowercase, k=length))
 
+def _result_grid(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    Build the rows and columns of the results table of one equipment.
+
+    Rows follow the order of assignment. After the base columns come one column per numeric cost of the
+    assignment and one per property of the order.
+
+    :param list jobs: Results of the equipment, as recorded by the LOG.
+    :return: Rows and column definitions for the AG Grid.
+    :rtype: tuple
+    """
+    rows = []
+    for position, job in enumerate(sorted(jobs, key=lambda j: int(j.get("round") or 0)), start=1):
+        costs = {key: value for key, value in (job.get("costs") or {}).items()
+                 if isinstance(value, (int, float)) and not isinstance(value, bool)}
+        props = _properties(job, "material_properties")
+        row = {
+            "position": position, "id": job.get("id"), "auction_material_id": job.get("auction_material_id"),
+            "round": job.get("round"), "auction_weight_tons": job.get("auction_weight_tons"),
+            "target_weight": job.get("target_weight"), "due_date": job.get("due_date"),
+            "priority": job.get("priority"), "_costs": list(costs), "_props": list(props),
+        }
+        row.update({"cost_" + key: value for key, value in costs.items()})
+        row.update({_property_field(key): value for key, value in props.items()})
+        rows.append(row)
+    columns = [
+        {"field": "position", "headerName": "#", "pinned": True, "filter": NUMBER_FILTER},
+        {"field": "id", "headerName": "Order", "pinned": True},
+        {"field": "auction_material_id", "headerName": "Material"},
+        {"field": "round", "headerName": "Round"},
+        {"field": "auction_weight_tons", "headerName": "Weight auctioned (t)", "filter": NUMBER_FILTER},
+        {"field": "target_weight", "headerName": "Order Weight (t)", "filter": NUMBER_FILTER},
+        {"field": "due_date", "headerName": "Due Date", "filter": "agDateColumnFilter"},
+        {"field": "priority", "headerName": "Priority", "filter": NUMBER_FILTER},
+    ]
+    for key in dict.fromkeys(key for row in rows for key in row["_costs"]):
+        columns.append({"field": "cost_" + key, "headerName": key, "filter": NUMBER_FILTER})
+    columns += _column_defs("Orders", rows)[len(BASE_COLUMNS["Orders"]):]
+    return rows, columns
+
+
 def make_ag_grid_for_equipment(equipment_id: Any, jobs: Any) -> Any:
     """
-    Generates a random letter identifier.
+    Render the results table of one equipment with its download button.
 
     :param equipment_id: Current equipment.
     :param jobs: Array of results(dict) with job information.
@@ -216,69 +289,212 @@ def make_ag_grid_for_equipment(equipment_id: Any, jobs: Any) -> Any:
     :return: HTML layout operated by the UI.
     :rtype: dash.html.Div
     """
-    c_defs = KeySearch.search_for_value("TableMappings")
+    rows, columns = _result_grid(jobs)
+    return html.Div([
+        html.Div([
+            html.Button("Download Equipment CSV", id="download-btn", className="dynreact-button"),
+        ], style={
+            "display": "flex",
+            "justifyContent": "flex-end",  # aligns button to the right
+            "margin": "10px"
+        }),
+        dcc.Download(id="download-csv"),
+        dash_ag.AgGrid(
+            className="ag-theme-alpine",
+            rowData=rows,
+            columnDefs=columns,
+            defaultColDef={"resizable": True, "sortable": True, "filter": True},
+            dashGridOptions={"domLayout": "autoHeight"},
+            style={"height": None, "width": "100%"},
+            columnSizeOptions={"defaultMinWidth": 125},
+            columnSize="responsiveSizeToFit",
+        )
+    ])
 
-    if c_defs:
-        # Paths can't have '.'
-        c_process = list(map(lambda d: {**d, "field": hashlib.sha256(d["headerName"].encode()).hexdigest()[0:5]}, c_defs))
-        row_data = flatten_jobs_and_transform(jobs, c_process)
 
-        return html.Div([
-            html.Div([
-                # Put the button here
-                html.Button("Download Equipment CSV", id="download-btn", className="dynreact-button"),
-            ], style={
-                "display": "flex",
-                "justifyContent": "flex-end",  # aligns button to the right
-                "margin": "10px"
-            }),
-            dcc.Download(id="download-csv"),
-            dash_ag.AgGrid(
-                className="ag-theme-alpine",
-                rowData=row_data,
-                columnDefs=c_process,
-                defaultColDef={"resizable": True, "sortable": True, "filter": True},
-                dashGridOptions={"domLayout": "autoHeight"},
-                style={"height": None, "width": "100%"},
-                columnSize="responsiveSizeToFit"  # Ensures no horizontal scroll
-            )
-        ])
+def _get_targeted_from_checkboxes(checkbox_values: Any, checkbox_ids: Any) -> list[str]:
+    """
+    Filter the checked equipments out of the schedule-checkbox state.
 
+    :param list checkbox_values: Values reported by each schedule checkbox.
+    :param list checkbox_ids: Pattern-matched ids of the same checkboxes.
+    :return: Equipment names whose Schedule equipment checkbox is checked.
+    :rtype: list
+    """
+    return [cid["equipment"] for val, cid in zip(checkbox_values, checkbox_ids) if val and "scheduled" in val]
+
+
+def _normalize_start_time_value(value: str | None) -> datetime.datetime | None:
+    """
+    Convert one browser datetime-local value into a UTC datetime.
+
+    :param str value: Value received from a datetime-local input, in the browser time zone.
+    :return: The datetime in UTC, or None if the value is empty or cannot be parsed.
+    :rtype: datetime.datetime
+    """
+    if value in (None, ""):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _properties(obj: Any, attribute: str) -> dict[str, Any]:
+    """
+    Read the site-specific properties of an order or material as a flat dictionary.
+
+    :param obj: Order or material, or a result record.
+    :param str attribute: Name of the properties field (material_properties for orders, properties for materials).
+    :return: Properties with nested values converted to text.
+    :rtype: dict
+    """
+    props = obj.get(attribute) if isinstance(obj, dict) else getattr(obj, attribute, None)
+    if isinstance(props, BaseModel):
+        props = props.model_dump(exclude_none=True)
+    if not isinstance(props, dict):
+        return {}
+    return {str(key): value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+            for key, value in props.items()}
+
+
+def _property_field(key: str) -> str:
+    """Grid field of one property, kept apart from the base columns."""
+    return "prop_" + key.replace(".", "_")
+
+
+def _column_defs(matype: str, rows: list[dict]) -> list[dict]:
+    """
+    Build the grid columns: the base columns of the mode followed by one column per property found in the rows.
+
+    :param str matype: Either Orders or Materials.
+    :param list rows: Rows of the grid, with their properties under the _props key.
+    :return: Column definitions for the AG Grid.
+    :rtype: list
+    """
+    columns = [dict(column) for column in BASE_COLUMNS[matype]]
+    columns[0].update({"pinned": True, "checkboxSelection": True, "headerCheckboxSelection": True})
+    keys = list(dict.fromkeys(key for row in rows for key in row.get("_props", [])))
+    for key in keys:
+        values = [row.get(_property_field(key)) for row in rows if row.get(_property_field(key)) is not None]
+        column = {"field": _property_field(key), "headerName": key}
+        if values and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+            column["filter"] = NUMBER_FILTER
+        columns.append(column)
+    return columns
+
+
+def _coils_by_equipment_order(snapshot: Snapshot, equipment_ids: set[int]) -> dict[tuple[int, str], list[Material]]:
+    """Group the materials placed at the given equipment by equipment and order."""
+    groups: dict[tuple[int, str], list[Material]] = {}
+    for coil in snapshot.material:
+        if coil.current_equipment is not None and coil.current_equipment in equipment_ids:
+            groups.setdefault((coil.current_equipment, str(coil.order)), []).append(coil)
+    return groups
+
+
+def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str) -> list[dict]:
+    """
+    Compute the grid rows of one equipment tab.
+
+    In Orders mode there is one row per order with materials at the equipment, weighing the materials it has
+    there; an order with a quality-locked material at the equipment is left out. In Materials mode there is one
+    row per material at the equipment that is not quality-locked. Rows are sorted by lot start time, with the
+    ones without lot at the end.
+
+    :param Snapshot snapshot: Snapshot to read the materials and orders from.
+    :param str equipment_name: Short name of the equipment.
+    :param str matype: Either Orders or Materials.
+    :return: Rows for the AG Grid.
+    :rtype: list
+    """
+    site = state.get_site()
+    equipment = site.get_equipment_by_name(equipment_name)
+    if equipment is None:
+        return []
+    coils = [coil for coil in snapshot.material if coil.current_equipment == equipment.id]
+    current, _, _ = _get_page_context()
+    try:
+        material_times = state.get_snapshot_provider().get_material_lot_times(
+            snapshot=current, material=[coil.id for coil in coils]) or {}
+    except NotImplementedError:  # Snapshot providers without lot times
+        material_times = {}
+    times = {coil.id: material_times.get(coil.id, {}).get(equipment.process) for coil in coils}
+
+    def lot_times(group: list[Material]) -> dict[str, str | None]:
+        found = [times[coil.id] for coil in group if times.get(coil.id) is not None]
+        return {
+            "lot_start_time": min(t.start for t in found).isoformat() if found else None,
+            "lot_end_time": max(t.end for t in found).isoformat() if found else None,
+        }
+
+    rows = []
+    if matype == "Materials":
+        for coil in coils:
+            if coil.quality_lock:
+                continue
+            props = _properties(coil, "properties")
+            rows.append({"id": coil.id, "order": coil.order, "weight": coil.weight,
+                         **lot_times([coil]), **{_property_field(k): v for k, v in props.items()},
+                         "_props": list(props), "source_equipment": equipment_name, "_mode": matype})
     else:
-        return html.Div([
-            html.Div([
-                # Put the button here
-                html.Button("Download Equipment CSV", id="download-btn", className="dynreact-button"),
-            ], style={
-                "display": "flex",
-                "justifyContent": "flex-end",  # aligns button to the right
-                "margin": "10px"
-            }),
-            dcc.Download(id="download-csv"),
-            html.Div("No TABLE_MAPPINGS are defined, unable to render Table")
-        ])
+        coils_per_order: dict[str, int] = {}
+        for coil in snapshot.material:
+            coils_per_order[str(coil.order)] = coils_per_order.get(str(coil.order), 0) + 1
+        for (_, order_id), group in _coils_by_equipment_order(snapshot, {equipment.id}).items():
+            order = snapshot.get_order(order_id)
+            if order is None or any(coil.quality_lock for coil in group):
+                continue
+            props = _properties(order, "material_properties")
+            rows.append({
+                "id": order.id,
+                "weight": sum(coil.weight or 0.0 for coil in group),
+                "target_weight": order.target_weight,
+                "due_date": order.due_date.isoformat() if order.due_date else None,
+                "priority": order.priority,
+                "allowed_equipment": ", ".join(
+                    e.name_short for e in (site.get_equipment(eid) for eid in order.allowed_equipment) if e is not None),
+                **lot_times(group),
+                "uncomplete_order": "Yes" if coils_per_order[order_id] > len(group) else "",
+                **{_property_field(k): v for k, v in props.items()},
+                "_props": list(props), "source_equipment": equipment_name, "_mode": matype,
+            })
+    return sorted(rows, key=lambda row: (not row.get("lot_start_time"), row.get("lot_start_time") or ""))
 
-def initialize_defaults(extra: Any=False) -> Any:
-    """
-    Initializes default values for the layout function.
 
-    :param bool extra: Whether to initialize extra variables.
-    :return: Tuple of default values.
-    :rtype: tuple
+def _auction_material_weights(snapshot: Snapshot, matype: str, selected: set[tuple[str, str]]) -> dict[str, float]:
     """
-    if extra:
-        return [], [], [], 'No', '', pd.DataFrame(), [], []
-    return 'None', 'Orders', [], [], [], []
+    Resolve the selected rows into the auctioned materials and the tonnage of each one.
 
-def build_resources_list(res_lst: Any) -> Any:
-    """
-    Builds a list of resources for selection.
+    In Orders mode each (equipment, order) pair is auctioned with one of its materials at that equipment, carrying
+    the weight of all of them. In Materials mode each material carries its own weight.
 
-    :param list res_lst: List of resource names.
-    :return: Tuple of resource options for a dropdown.
-    :rtype: tuple
+    :param Snapshot snapshot: Snapshot to read the materials from.
+    :param str matype: Either Orders or Materials.
+    :param set selected: Pairs of source equipment name and selected order or material id.
+    :return: Tonnage keyed by auctioned material id.
+    :rtype: dict
     """
-    return res_lst, []
+    if matype == "Materials":
+        return {material_id: snapshot.get_material(material_id, do_raise=True).weight
+                for _, material_id in sorted(selected)}
+    site = state.get_site()
+    equipment_ids = {}
+    for name in {name for name, _ in selected}:
+        equipment = site.get_equipment_by_name(name)
+        if equipment is None:
+            raise ValueError(f"Unknown source equipment {name}. Refresh the selection.")
+        equipment_ids[name] = equipment.id
+    groups = _coils_by_equipment_order(snapshot, set(equipment_ids.values()))
+    weights = {}
+    for name, order_id in sorted(selected):
+        coils = groups.get((equipment_ids[name], order_id), [])
+        if not coils or any(coil.quality_lock for coil in coils):
+            raise ValueError(f"Order {order_id} is unavailable at {name}. Refresh the selection.")
+        weights[coils[0].id] = sum(coil.weight or 0.0 for coil in coils)
+    return weights
+
 
 def generate_page_header(snpshot: Any) -> Any:
     """
@@ -291,9 +507,10 @@ def generate_page_header(snpshot: Any) -> Any:
     return html.Div([
         dcc.Location(id="agents-url", refresh=False),
         html.H1("Short term planning", id="agp-title"),
-        html.H2(f"Interesting Equipments and Materials for: {snpshot}", id="ag-page"),
+        html.H2(f"Snapshot: {snpshot}", id="ag-page"),
         html.Br()
     ])
+
 
 def generate_material_type_section(default_value: Any='Orders') -> Any:
     """
@@ -318,142 +535,41 @@ def generate_material_type_section(default_value: Any='Orders') -> Any:
         id="ag-sect1"
     )
 
-def generate_resource_section(res_all: Any, res_def: Any) -> Any:
-    """
-    Generates the resource selection section using Dropdown.
 
-    :param res_all: All available resources.
-    :param res_def: Default selected resources.
-    :return: HTML Div with resource selector.
+def generate_create_section() -> Any:
+    """
+    Generates the reference name, the auction clock, the Create button and the Preserve assigned orders checkbox.
+
+    :return: HTML Div with the auction creation controls.
     :rtype: dash.html.Div
     """
     return html.Div([
-        generate_material_type_section(),
-        html.Br(),
         html.Div([
-            html.Div("Targeted Equipments: ", id="ag-cont_item-resources"),
-            dcc.Dropdown(
-                options=res_all,
-                value=res_def,
-                multi=True,
-                id="ag-resources",
-            )],
-            className="agents-selector-resources",
-            id="ag-sect2"
-        ),
-        html.Br(),
-        html.Div(id="ag-equipment-configs", style={"margin-top": "20px"}),
-        html.Br(),
-    ])
-
-def generate_materials_section(lmats: Any, s_mats: Any) -> Any:
-    """
-    Generates the materials selection section using Dropdown.
-
-    :param lmats: Available materials.
-    :param s_mats: Selected materials.
-    :return: HTML Div with materials selector.
-    :rtype: dash.html.Div
-    """
-    return html.Div([
-        html.Div(
-            children="Targeted Orders (click to unselect): ",
-            id="ag-cont_item-materials"
-        ),
-        dcc.Dropdown(
-            options=lmats,
-            value=s_mats,
-            multi=True,
-            id="ag-materials",
-        )],
-        className="agents-selector-materials",
-        id="ag-sect3",
-        style=NO_DISPLAY
-    )
-
-def generate_ass_material_type_section(default_value: Any='No') -> Any:
-    """
-    Generates the assigned materials type section.
-
-    :param default_value: Default value for including assigned materials.
-    :return: HTML Div with assigned material type selector.
-    :rtype: dash.html.Div
-    """
-    return html.Div([
-        html.Div(
-            children="Include materials/orders assigned to non-targeted resources?: ",
-            id="ag-cont_ass-materials"
-        ),
-        dcc.RadioItems(
-            options=[
-                {'label': 'Yes', 'value': 'Yes'},
-                {'label': 'No', 'value': 'No'}
-            ],
-            value=default_value,
-            inline=True,
-            id="ag-ass-matypes",
-        )],
-        className="agents-selector-ass-matypes",
-        id="ag-sect4"
-    )
-
-def generate_ass_materials_section(amats: Any, as_mats: Any) -> Any:
-    """
-    Generates the assigned materials selection section using Dropdown.
-
-    :param list amats: List of associated materials.
-    :param list as_mats: List of selected associated materials.
-    :return: Associated materials selection HTML component.
-    :rtype: dash.html.Div
-    """
-    return html.Div([
-        html.Div(
-            children="Targeted Assigned Orders (click to select): ",
-            id="ag-cont_item-ass-materials"
-        ),
-        dcc.Dropdown(
-            options=amats,
-            value=as_mats,
-            multi=True,
-            id="ag-ass-materials",
-        )],
-        className="agents-selector-ass-materials",
-        id="ag-sect5",
-        style=NO_DISPLAY
-    )
-
-def generate_input_section(txt_def: Any) -> Any:
-    """
-    Generates the input section for entering reference names.
-
-    :param str txt_def: Default text value for the input field.
-    :return: Input field HTML component.
-    :rtype: dash.html.Div
-    """
-    return html.Div([
-        html.P('Enter the ReferenceName for this simulation:'),
-        dcc.Input(id='ag-ref', type='text', debounce=True, value=txt_def),
-        html.Label("Auction clock start (optional)", htmlFor="ag-clock-start"),
-        dcc.Input(id="ag-clock-start", type="datetime-local"),
-        html.P(id='ag-err', style={'color': 'red'}),
-        html.P(id='ag-out')
-    ])
+            html.P('Reference Name:', id="ag-ref-label", style={"fontWeight": "bold", "margin": "0 10px 0 0"}),
+            dcc.Input(id='ag-ref', type='text', debounce=True, value="",
+                      style={"padding": "5px", "marginRight": "15px"}),
+            html.Label("Auction clock start (optional)", htmlFor="ag-clock-start", id="ag-clock-label"),
+            dcc.Input(id="ag-clock-start", type="datetime-local"),
+            html.Button("Create Auction", id="ag-submit", n_clicks=0,
+                        className="dynreact-button dynreact-button-right"),
+            dcc.Checklist(
+                id="preserve-assigned",
+                options=[{"label": " Preserve assigned orders", "value": "preserve"}],
+                value=[],
+                style={"display": "inline-flex", "alignItems": "center"}
+            ),
+        ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap", "gap": "8px"}),
+    ], style={"marginTop": "20px", "marginBottom": "10px"})
 
 
 def generate_buttons() -> Any:
     """
-    Generates the buttons for creating and starting an auction.
+    Generates the buttons shown once the auction is created.
 
     :return: HTML Div with action buttons.
     :rtype: dash.html.Div
     """
     return html.Div([
-        html.Button(
-            children='Create Auction',
-            id='ag-submit',
-            n_clicks=0,
-            style=DISPLAY_BLOCK
-        ),
         html.Button(
             children='Start Auction',
             id='ag-start',
@@ -484,6 +600,7 @@ def generate_buttons() -> Any:
         style={'display': 'flex', 'justify-content': 'space-between', 'width': '100%'}
     )
 
+
 def generate_status_section() -> Any:
     """
     Generates the status display section.
@@ -503,6 +620,87 @@ def generate_status_section() -> Any:
         ),
     ])
 
+
+def make_equipment_tab(equipment_name: str) -> Any:
+    """
+    Build the content of one equipment tab: the schedule checkbox, the controls of a scheduled equipment and the
+    grid with its orders or materials. The rows and columns are loaded when the tab is opened.
+
+    :param str equipment_name: Short name of the equipment.
+    :return: HTML Div with the tab content.
+    :rtype: dash.html.Div
+    """
+    schedule_checkbox = html.Div([
+        dcc.Checklist(
+            id={"type": "schedule-checkbox", "equipment": equipment_name},
+            options=[{"label": " Schedule equipment", "value": "scheduled"}],
+            value=[],
+            style={"display": "inline-flex", "alignItems": "center"}
+        )
+    ], style={"marginBottom": "10px"})
+
+    top_controls = html.Div([
+        html.Div([
+            html.Span("Last order: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            dcc.Dropdown(
+                id={"type": "last-order-dd", "equipment": equipment_name},
+                options=[],
+                style={"width": "200px", "display": "inline-block"}
+            )
+        ], style={"display": "inline-block", "marginRight": "30px"}),
+        html.Div([
+            html.Span("Available from: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            dcc.Input(
+                id={"type": "start-time-input", "equipment": equipment_name},
+                type="datetime-local",
+                step=1,
+                style={"width": "200px", "padding": "5px", "fontFamily": "inherit"}
+            )
+        ], style={"display": "inline-block", "marginRight": "30px"}),
+        html.Div([
+            html.Span("Target Tons: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            dcc.Input(
+                id={"type": "target-tons-input", "equipment": equipment_name},
+                type="number",
+                placeholder="150000",
+                style={"width": "120px", "padding": "5px", "fontFamily": "inherit"}
+            )
+        ], style={"display": "inline-block", "marginRight": "30px"}),
+    ],
+    id={"type": "top-controls-container", "equipment": equipment_name},
+    style={"display": "none", "marginBottom": "15px", "marginTop": "10px", "alignItems": "center"})
+
+    table = dash_ag.AgGrid(
+        id={"type": "equipment-ag-grid", "equipment": equipment_name},
+        columnDefs=_column_defs("Orders", []),
+        defaultColDef={"filter": "agTextColumnFilter", "filterParams": {"buttons": ["reset"]}},
+        dashGridOptions={
+            "tooltipShowDelay": 250,
+            "rowSelection": "multiple",
+            "suppressRowClickSelection": True,
+            "domLayout": "autoHeight",
+            "isRowSelectable": {"function": "params.data ? params.data._is_disabled !== true : false"}
+        },
+        rowData=[],
+        getRowId="params.data.id",
+        className="ag-theme-alpine",
+        style={"height": None},
+        columnSizeOptions={"defaultMinWidth": 125},
+        columnSize="responsiveSizeToFit",
+        getRowStyle={
+            "styleConditions": [
+                {
+                    "condition": "params.data && params.data._is_disabled === true",
+                    "style": {"backgroundColor": "#e0e0e0", "color": "#999999"}
+                }
+            ]
+        }
+    )
+
+    store = dcc.Store(id={"type": "equipment-raw-data", "equipment": equipment_name}, data=[])
+    return html.Div([schedule_checkbox, top_controls, table, store])
+
+
 def layout(*args: Any, **kwargs: Any) -> Any:
     """
     Function defining the Flask layout for the STP Agents.
@@ -512,34 +710,48 @@ def layout(*args: Any, **kwargs: Any) -> Any:
     :return: HTML layout operated by the UI.
     :rtype: dash.html.Div
     """
-    # Initialize default values
-    snpshot, mat_def, res_all, res_def, lmats, s_mats = initialize_defaults()
-    o_mats, amats, as_mats, mat_ass_def, txt_def, resul, res_no_all, res_no_def = initialize_defaults(extra=True)
     current, res_lst, _ = _get_page_context()
+    snpshot = cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z") if current is not None else 'None'
+    equipment_names = res_lst if current is not None else []
+    procs = state.get_site().processes
+    first_process = procs[0].name_short if procs else None
 
-    # Update values if there is a current state
-    if current is not None:
-        snpshot = cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z")
-        res_all, res_def = build_resources_list(res_lst)
+    tabs_buttons = [
+        html.Button(eq_name, id={"type": "eq-tab-button", "equipment": eq_name}, style=BASE_BTN_STYLE, n_clicks=0)
+        for eq_name in equipment_names
+    ]
+    tabs_contents = [
+        html.Div(make_equipment_tab(eq_name), id={"type": "eq-tab-content", "equipment": eq_name},
+                 hidden=True, style=BODY_STYLE)
+        for eq_name in equipment_names
+    ]
 
-    # Generate HTML layout
     htmscr = html.Div([
         html.Link(
             href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0&icon_names=refresh",
             rel="stylesheet"
         ),
         language,
-        dcc.Store(id='stored-data'),
         dcc.Store(id='has_initialized_session', data=False),
         dcc.Store(id='auction-store', storage_type="memory"),
+        dcc.Store(id='active-equipment-tab', data=None),
         generate_page_header(snpshot),
-        generate_resource_section(res_all, res_def),
-        generate_materials_section(lmats, s_mats),
-        generate_ass_material_type_section(mat_ass_def),
+        generate_material_type_section(),
         html.Br(),
-        generate_ass_materials_section(amats, as_mats),
-        generate_input_section(txt_def),
+        html.Div([
+            html.P('Process:', id="ag-process-label", style={"fontWeight": "bold", "margin": "0 10px 0 0"}),
+            dcc.Dropdown(
+                id='process-selector',
+                options=[{"value": p.name_short, "label": p.name_short} for p in procs],
+                value=first_process,
+                clearable=False,
+                style={"width": "200px", "display": "inline-block"}
+            ),
+        ], style={"display": "flex", "alignItems": "center", "marginBottom": "1em"}),
+        html.Div(tabs_buttons, style=HEADER_STYLE),
         dcc.Loading([
+            html.Div(tabs_contents),
+            generate_create_section(),
             generate_buttons(),
             generate_status_section(),
             dcc.Tabs(
@@ -567,130 +779,202 @@ def layout(*args: Any, **kwargs: Any) -> Any:
     return htmscr
 
 
-@app.callback(  Output('ag-cont_item-materials','children'),
-            Output('ag-materials','options'),
-            Output('ag-sect3','style'),
-            Output('ag-materials','value'),
-            Input( 'ag-matypes','value'),
-            Input( 'ag-resources','value'))
-def set_materials(matype: Any, plants: Any) -> Any:
+@app.callback(
+    Output("active-equipment-tab", "data"),
+    Input({"type": "eq-tab-button", "equipment": ALL}, "n_clicks"),
+    Input({"type": "schedule-checkbox", "equipment": ALL}, "value"),
+    Input('process-selector', 'value'),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
+    State("active-equipment-tab", "data"),
+    prevent_initial_call=True
+)
+def handle_tab_click(n_clicks: Any, checkbox_values: Any, selected_process: Any, checkbox_ids: Any,
+                     active_tab: Any) -> Any:
     """
-    Function to prepare the list of materials to use in the auction
+    Determine the active equipment tab from tab-button clicks and schedule checkbox state.
 
-    :param str matype: Either Materials or Orders.
-    :param list plants: List of resources to be part of the auction.
+    :param list n_clicks: Click counts of each tab button.
+    :param list checkbox_values: Values of every schedule checkbox.
+    :param str selected_process: Currently selected planning process.
+    :param list checkbox_ids: Pattern-matched ids of the schedule checkboxes.
+    :param str active_tab: Previously active equipment.
+    :return: Equipment short name of the new active tab, None to clear it, or no update.
+    """
+    if not ctx.triggered_id:
+        return dash.no_update
+    if ctx.triggered_id == 'process-selector':
+        return None
+    if isinstance(ctx.triggered_id, dict) and ctx.triggered_id.get("type") == "schedule-checkbox":
+        target_equipments = _get_targeted_from_checkboxes(checkbox_values, checkbox_ids)
+        if not target_equipments or active_tab in target_equipments:
+            return active_tab
+        return target_equipments[0]
+    return ctx.triggered_id["equipment"]
 
-    :return: Tuple of string, list, dictionary and list of materials.
+
+@app.callback(
+    Output({"type": "eq-tab-button", "equipment": ALL}, "style"),
+    Output({"type": "eq-tab-content", "equipment": ALL}, "hidden"),
+    Output({"type": "top-controls-container", "equipment": ALL}, "style"),
+    Input("active-equipment-tab", "data"),
+    Input({"type": "schedule-checkbox", "equipment": ALL}, "value"),
+    Input('process-selector', 'value'),
+    State({"type": "eq-tab-button", "equipment": ALL}, "id"),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
+)
+def update_tabs_ui(active_tab: Any, checkbox_values: Any, selected_process: Any, button_ids: Any,
+                   checkbox_ids: Any) -> Any:
+    """
+    Update tab button styles, content visibility and the controls of the scheduled equipment.
+
+    :param str active_tab: Equipment short name of the active tab.
+    :param list checkbox_values: Values of every schedule checkbox.
+    :param str selected_process: Currently selected planning process.
+    :param list button_ids: Pattern-matched ids of the tab buttons.
+    :param list checkbox_ids: Pattern-matched ids of the schedule checkboxes.
+    :return: Tuple of button styles, content-hidden flags and top-controls styles.
     :rtype: tuple
     """
-    if len(matype) > 0 and len(plants) > 0:
-        res  = []
-        site = state.get_site()
-        current = state.get_snapshot_provider().current_snapshot_id()
-        snapshot = state.get_snapshot(current) if current is not None else state.get_snapshot()
-        if snapshot is None:
-            titx = f'Targeted {matype} (no active snapshot available):'
-            return titx, [], DISPLAY_BLOCK, []
-        all_materials = []
-
-        for ir in plants:
-            equipment = site.get_equipment_by_name(ir)
-            if equipment is None:
-                continue
-            stg_act = equipment.storage_in
-
-            if matype == 'Materials':
-                lmts = snapshot.get_material_current_equipment(ir)
-            else:
-                lmts = snapshot.get_orders_current_equipment(ir)
-
-            all_materials.extend(sorted(lmts))
-
-        # Remove duplicates
-        unique_materials = []
-        seen = set()
-        for mat in all_materials:
-            if mat not in seen:
-                unique_materials.append(mat)
-                seen.add(mat)
-
-        titx= f'Targeted {matype} (click to unselect from {len(unique_materials)} entries):'
-
-        for ic in unique_materials:
-            res.append({"label": str(ic), "value": str(ic)})
-
-        return titx, res, DISPLAY_BLOCK, [r["value"] for r in res]
-    else:
-        if matype == 'Materials':
-            titx = 'Targeted Materials (select resources first):'
+    target_equipments = _get_targeted_from_checkboxes(checkbox_values, checkbox_ids)
+    site = state.get_site()
+    styles, hiddens, ctrl_styles = [], [], []
+    for bid in button_ids:
+        eq_name = bid["equipment"]
+        equipment = site.get_equipment_by_name(eq_name)
+        in_selected_process = selected_process is None or (equipment is not None and equipment.process == selected_process)
+        is_target = eq_name in target_equipments
+        is_active = eq_name == active_tab and in_selected_process
+        if not in_selected_process:
+            current_style = {**BASE_BTN_STYLE, "display": "none"}
         else:
-            titx = 'Targeted Orders (select resources first):'
+            current_style = ACTIVE_BTN_STYLE.copy() if is_active else BASE_BTN_STYLE.copy()
+            if is_target:
+                current_style["color"] = "#d93025"
+        styles.append(current_style)
+        hiddens.append(not is_active)
+        ctrl_styles.append({"display": "flex" if is_target else "none", "marginBottom": "15px", "marginTop": "10px",
+                            "alignItems": "center"})
+    return styles, hiddens, ctrl_styles
 
-        return titx, [], NO_DISPLAY, []
 
-#
-@app.callback( Output('ag-cont_item-ass-materials','children'),
-           Output('ag-ass-materials','options'),
-           Output('ag-sect5','style'),
-           Output('ag-ass-materials','value'),
-           Input( 'ag-matypes','value'),
-           Input( 'ag-resources','value'),
-           Input( 'ag-ass-matypes','value'))
-def set_ass_materials(matype: Any, plants: Any, ass_mats: Any) -> Any:
+@app.callback(
+    Output({"type": "schedule-checkbox", "equipment": ALL}, "value"),
+    Output({"type": "equipment-ag-grid", "equipment": ALL}, "selectedRows", allow_duplicate=True),
+    Output({"type": "last-order-dd", "equipment": ALL}, "value"),
+    Input('process-selector', 'value'),
+    Input('ag-matypes', 'value'),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
+    prevent_initial_call=True
+)
+def clear_selections(selected_process: Any, matype: Any, checkbox_ids: Any) -> Any:
     """
-    Function to prepare the list of materials to use in the aunction
+    Clear the schedule checkboxes, the grid selections and the last orders when the process or the mode changes.
 
-    :param str matype: Either Materials or Orders.
-    :param list plants: List of resources to be part of the auction.
-    :param list ass_mats: List of materials already assigned
-
-    :return: Tuple of string, list, dictionary and list of materials.
+    :param str selected_process: Newly selected planning process.
+    :param str matype: Either Orders or Materials.
+    :param list checkbox_ids: Pattern-matched ids of the schedule checkboxes.
+    :return: Tuple of checkbox values, selections and last orders, one per equipment.
     :rtype: tuple
     """
-    if len(matype) > 0 and len(plants) > 0 and ass_mats == 'Yes':
-        res = []
-        site = state.get_site()
-        current = state.get_snapshot_provider().current_snapshot_id()
-        snapshot = state.get_snapshot(current) if current is not None else state.get_snapshot()
-        if snapshot is None:
-            return '', [], NO_DISPLAY, []
-        all_assigned_materials = []
-        amts: list[Any] = []
+    empty = [[] for _ in checkbox_ids]
+    return empty, [[] for _ in checkbox_ids], [None for _ in checkbox_ids]
 
-        for ir in plants:
-            cplnt = site.get_equipment_by_name(ir)
-            if cplnt is None:
-                continue
-            stg_act = cplnt.storage_in
 
-            if matype == 'Materials':
-                amts = snapshot.get_material_equipment(site, ir, stg_act, cplnt.id)
-            else:
-                amts = snapshot.get_orders_equipment(site, ir, stg_act,cplnt.id)
+@app.callback(
+    Output({"type": "equipment-raw-data", "equipment": ALL}, "data"),
+    Output({"type": "equipment-ag-grid", "equipment": ALL}, "columnDefs"),
+    Output({"type": "last-order-dd", "equipment": ALL}, "options"),
+    Input("active-equipment-tab", "data"),
+    Input('ag-matypes', 'value'),
+    State({"type": "equipment-raw-data", "equipment": ALL}, "id"),
+    State({"type": "equipment-raw-data", "equipment": ALL}, "data"),
+    prevent_initial_call="initial_duplicate",
+)
+def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, existing_rows: Any) -> Any:
+    """
+    Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode.
 
-            all_assigned_materials.extend(sorted(amts))
+    :param str active_tab: Equipment short name of the active tab.
+    :param str matype: Either Orders or Materials.
+    :param list raw_data_ids: Pattern-matched ids of the raw-data stores.
+    :param list existing_rows: Current rows held by each raw-data store.
+    :return: Tuple of raw-data, grid columns and last-order options, one entry per equipment.
+    :rtype: tuple
+    """
+    no_updates = [dash.no_update for _ in raw_data_ids]
+    if not active_tab:
+        return no_updates, no_updates, no_updates
+    if any(rid["equipment"] == active_tab and rows and rows[0].get("_mode") == matype
+           for rid, rows in zip(raw_data_ids, existing_rows)):
+        return no_updates, no_updates, no_updates
 
-        # Remove duplicates and entries already in the targeted list
-        seen = set()
-        for ir in plants:
-            if matype == 'Materials':
-                seen.update(snapshot.get_material_current_equipment(ir))
-            else:
-                seen.update(snapshot.get_orders_current_equipment(ir))
-        unique_assigned_materials = []
-        for mat in all_assigned_materials:
-            if mat not in seen:
-                unique_assigned_materials.append(mat)
-                seen.add(mat)
+    _, _, snapshot = _get_page_context()
+    row_data = _rows_for_equipment(snapshot, active_tab, matype) if snapshot is not None else []
+    columns = _column_defs(matype, row_data)
+    options = [{"label": str(row["id"]), "value": str(row["id"])} for row in row_data]
 
-        titx= f'Targeted {matype} (click to select from {len(unique_assigned_materials)} entries):'
+    def for_active(value: Any) -> list:
+        return [value if rid["equipment"] == active_tab else dash.no_update for rid in raw_data_ids]
 
-        for ic in unique_assigned_materials:
-            res.append({"label": str(ic), "value": str(ic)})
+    return for_active(row_data), for_active(columns), for_active(options)
 
-        return titx, res, DISPLAY_BLOCK, [r["value"] for r in res]
 
-    return '', [], NO_DISPLAY, []
+@app.callback(
+    Output({"type": "equipment-ag-grid", "equipment": MATCH}, "rowData"),
+    Output({"type": "equipment-ag-grid", "equipment": MATCH}, "selectedRows"),
+    Output({"type": "start-time-input", "equipment": MATCH}, "value"),
+    Input({"type": "last-order-dd", "equipment": MATCH}, "value"),
+    Input({"type": "schedule-checkbox", "equipment": MATCH}, "value"),
+    Input({"type": "equipment-raw-data", "equipment": MATCH}, "data"),
+    State({"type": "equipment-ag-grid", "equipment": MATCH}, "selectedRows"),
+    prevent_initial_call=True,
+)
+def update_grid_logic(last_order_id: Any, schedule_checkbox_val: Any, raw_data: Any,
+                      current_selected_rows: Any) -> Any:
+    """
+    Recompute the grid rows, the disabled rows, the selection and the available-from time after the rows are
+    loaded or the user changes the last order or the schedule checkbox. In a scheduled equipment the rows up to the last order are disabled, and the
+    equipment is available from the end of the lot of the last order.
+
+    :param str last_order_id: Id of the selected last order or material.
+    :param list schedule_checkbox_val: Value of the schedule checkbox.
+    :param list raw_data: Rows of the equipment store.
+    :param list current_selected_rows: Rows previously selected in the grid.
+    :return: Tuple of updated rows, new selected rows and available-from value.
+    :rtype: tuple
+    """
+    if not raw_data:
+        return [], [], dash.no_update
+
+    is_target = bool(schedule_checkbox_val and "scheduled" in schedule_checkbox_val)
+    last_order_index = -1
+    new_start_time = dash.no_update
+    if last_order_id:
+        new_start_time = ""
+        for i, row in enumerate(raw_data):
+            if str(row.get("id")) == str(last_order_id):
+                last_order_index = i
+                end_time = row.get("lot_end_time")
+                if end_time and isinstance(end_time, str):
+                    new_start_time = (datetime.datetime.fromisoformat(end_time).astimezone()
+                                      .replace(tzinfo=None).isoformat(timespec="seconds"))
+                break
+
+    trigger_type = ctx.triggered_id.get("type") if ctx.triggered_id else None
+    just_targeted = is_target and trigger_type == "schedule-checkbox"
+    just_untargeted = not is_target and trigger_type == "schedule-checkbox"
+    selected_ids = {str(r.get("id")) for r in (current_selected_rows or [])}
+
+    updated_rows, new_selection = [], []
+    for i, row in enumerate(raw_data):
+        row = {**row, "_is_disabled": is_target and i <= last_order_index}
+        updated_rows.append(row)
+        if row["_is_disabled"] or just_untargeted:
+            continue
+        if just_targeted or str(row.get("id")) in selected_ids:
+            new_selection.append(row)
+    return updated_rows, new_selection, new_start_time
+
 
 @app.callback(
     Output('ag-status', 'children'),
@@ -709,24 +993,25 @@ def set_ass_materials(matype: Any, plants: Any, ass_mats: Any) -> Any:
     Input('ag-restart', 'n_clicks'),
     State('ag-ref', 'value'),
     State('ag-matypes', 'value'),
-    State('ag-resources', 'value'),
-    State('ag-materials', 'value'),
-    State('ag-ass-matypes', 'value'),
-    State('ag-ass-materials', 'value'),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "value"),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
+    State({"type": "equipment-ag-grid", "equipment": ALL}, "selectedRows"),
+    State({"type": "start-time-input", "equipment": ALL}, "value"),
+    State({"type": "start-time-input", "equipment": ALL}, "id"),
+    State({"type": "target-tons-input", "equipment": ALL}, "value"),
+    State({"type": "target-tons-input", "equipment": ALL}, "id"),
     State('auction-store', 'data'),
-    State('has_initialized_session', 'data'),
-    State({'type': 'equip-date', 'index': ALL}, 'value'),
+    State('preserve-assigned', 'value'),
     State('ag-clock-start', 'value'),
-    State({'type': 'equip-date', 'index': ALL}, 'id'),
     prevent_initial_call=True
 )
 def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_end: Any, ag_restart: Any,
-                          reftxt: Any, matype: Any, resources: Any, materials: Any, ass_type: Any, ass_materials: Any,
-                          auction_data: Any, has_initialized: Any, dates: Any, auction_start: str | None = None,
-                          date_ids: list[dict] | None = None) -> Any:
+                           reftxt: Any, matype: Any, checkbox_values: Any, checkbox_ids: Any, all_selected_rows: Any,
+                           start_time_values: Any, start_time_ids: Any, target_tons_values: Any,
+                           target_tons_ids: Any, auction_data: Any, preserve_assigned: Any,
+                           auction_start: str | None = None) -> Any:
     """
     Handles all auction-related actions based on button clicks.
-    Includes complete logic for both Orders and Materials material types.
 
     :param ag_create: Number of clicks on Create button.
     :param ag_start: Number of clicks on Start button.
@@ -735,36 +1020,42 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
     :param ag_restart: Number of clicks on Restart button.
     :param reftxt: Reference text for the auction.
     :param matype: Material type (Materials or Orders).
-    :param resources: Selected resources.
-    :param materials: Selected materials.
-    :param ass_type: Whether to include assigned materials.
-    :param ass_materials: Selected assigned materials.
+    :param checkbox_values: Schedule-checkbox values per equipment.
+    :param checkbox_ids: Pattern-matched ids of the schedule checkboxes.
+    :param all_selected_rows: Selected rows of each equipment grid.
+    :param start_time_values: Available-from values per equipment.
+    :param start_time_ids: Pattern-matched ids of the available-from inputs.
+    :param target_tons_values: Target tonnage values per equipment.
+    :param target_tons_ids: Pattern-matched ids of the target tonnage inputs.
     :param auction_data: Stored auction data.
-    :param has_initialized: Whether session has been initialized.
-    :param dates: List of start dates for each equipment.
+    :param preserve_assigned: Value of the Preserve assigned orders checkbox.
+    :param auction_start: Auction clock start.
     :return: Tuple with updated UI states and data.
     :rtype: tuple
     """
-    # Deserialize auction if it exists
-    if auction_data:
-        auction = Auction.model_validate_json(auction_data)
-    else:
-        auction = Auction(
-            all_equip=res_lst,
-            equip=[],
-            snapshot=current.strftime("%Y-%m-%dT%H:%M:%S%z") if current else ""
-        )
-
-    # Determine which button was clicked
+    auction = Auction.model_validate_json(auction_data) if auction_data else _new_auction()
     triggered_id = ctx.triggered_id
 
+    if triggered_id == 'ag-submit' and len(reftxt or "") < 6:
+        text = f'Auction cannot be created: Reference must be larger than 5 characters: {reftxt or ""}'
+        return (text,) + (dash.no_update,) * 8
     if triggered_id == 'ag-submit':
-        if date_ids is not None:
-            dates_by_equipment = {field["index"]: value for field, value in zip(date_ids, dates)}
-            dates = [dates_by_equipment.get(equipment) for equipment in (resources or [])]
-        return handle_create_click(ag_create, reftxt, matype, resources, materials,
-                                  ass_type, ass_materials, auction, dates, auction_start)
-    elif triggered_id == 'ag-start':
+        plnts = _get_targeted_from_checkboxes(checkbox_values, checkbox_ids)
+        # Source tabs and bidding destinations are independent.
+        selected = {(row["source_equipment"], str(row["id"])) for rows in all_selected_rows for row in (rows or [])}
+        start_times = {sid["equipment"]: _normalize_start_time_value(value)
+                       for sid, value in zip(start_time_ids, start_time_values)}
+        target_tons = {tid["equipment"]: value for tid, value in zip(target_tons_ids, target_tons_values)
+                       if value not in (None, "")}
+        return handle_create_click(
+            ag_create, reftxt, matype, selected, plnts, auction,
+            {eq: tons for eq, tons in target_tons.items() if eq in plnts},
+            {eq: start for eq, start in start_times.items() if eq in plnts and start is not None},
+            bool(preserve_assigned), _normalize_start_time_value(auction_start),
+        )
+    # The auction keeps the reference it was created with, even if the field is edited afterwards.
+    reftxt = auction.code or reftxt
+    if triggered_id == 'ag-start':
         return handle_start_click(ag_start, reftxt, auction)
     elif triggered_id == 'ag-refresh':
         return handle_refresh_click(ag_refresh, reftxt, auction)
@@ -775,42 +1066,38 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
 
     return dash.no_update
 
-def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lmats: Any, ass_type: Any, amats: Any, auction: Any, dates: Any, auction_start: str | None = None) -> Any:
+
+def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[tuple[str, str]], plnts: list[str],
+                        auction: Auction, target_tons: dict[str, Any], start_times: dict[str, datetime.datetime],
+                        preserve_assigned: bool = False, auction_start: datetime.datetime | None = None) -> Any:
     """
     Handles the logic when the 'Create Auction' button is clicked.
-    Supports both Materials and Orders material types with proper conversion logic.
 
     :param ag_create: Number of clicks on the Create button.
     :param reftxt: Topic under which the auction will take place.
     :param matype: Material type (Materials or Orders).
-    :param plnts: List of selected plants/resources.
-    :param lmats: List of selected materials.
-    :param ass_type: Whether to include assigned materials ('Yes' or 'No').
-    :param amats: List of assigned materials.
+    :param selected: Pairs of source equipment name and selected order or material id.
+    :param plnts: Scheduled equipment names.
     :param auction: Current auction object.
-    :param dates: List of start dates for each equipment.
+    :param target_tons: Target tonnage keyed by scheduled equipment name.
+    :param start_times: Available-from time keyed by scheduled equipment name.
+    :param preserve_assigned: If True, materials assigned to a scheduled equipment only bid to that equipment.
+    :param auction_start: Auction clock start.
     :return: Tuple containing the auction status message, styling options,
              tabs, and serialized auction.
     :rtype: tuple
     """
-
     current, _, snapshot = _get_page_context()
     if snapshot is None or current is None:
         text = "No active snapshot is available to resolve the selection."
-        return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, JobStatus.E, dash.no_update
+        return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
+    if not plnts:
+        text = "Select at least one equipment to schedule."
+        return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
 
-    selected = lmats or []
-    assigned = (amats or []) if ass_type == 'Yes' else []
-    snpshot = current.strftime("%Y-%m-%dT%H:%M:%S%z")
+    snpshot = cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
-        equip_configs = {
-            plant: {"start_time": datetime.datetime.fromisoformat(value).astimezone(datetime.timezone.utc)}
-            for plant, value in zip(plnts, dates) if value
-        }
-        t0 = datetime.datetime.fromisoformat(auction_start).astimezone(datetime.timezone.utc) if auction_start else None
-        material_weights = oss_auction_material_weights(
-            snapshot, state.get_site(), plnts, matype, selected, assigned,
-        )
+        material_weights = _auction_material_weights(cast(Snapshot, snapshot), matype, selected)
         os_mats = list(material_weights)
         initialize_auction(
             topic=reftxt,
@@ -818,19 +1105,17 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: Any, plnts: Any, lm
             resources=plnts,
             materials=os_mats,
             verbose=0,
-            equip_configs=equip_configs,
-            auction_start_time=t0,
+            equip_configs={plant: {"start_time": start} for plant, start in start_times.items()},
+            auction_start_time=auction_start,
             material_weights=material_weights,
+            target_tons=target_tons,
+            preserve_assigned=preserve_assigned,
         )
         auction.equip = list(plnts)
         auction.resul = {}
         auction.snapshot = snpshot
-
-        if matype in ('Materials', 'Coils'):
-            auction.set_lists(reftxt, os_mats, matype, os_mats)
-        else:  # Orders
-            auction.set_lists(reftxt, list(dict.fromkeys(selected + assigned)), matype, os_mats)
-
+        selected_ids = list(dict.fromkeys(item_id for _, item_id in sorted(selected)))
+        auction.set_lists(reftxt, selected_ids if matype == "Orders" else os_mats, matype, os_mats)
         auction.auction_status = JobStatus.L
 
         # Delay to allow auction agents to launch
@@ -1016,12 +1301,8 @@ def handle_end_click(ag_end: Any, reftxt: Any, auction: Any) -> Any:
     # Small wait for cleanup
     sleep(SMALL_WAIT, producer=producer, verbose=VB)
 
+    # The results stay on screen until Restart.
     text = f'Auction ended on {datetime.datetime.now()}, you may now refresh the page.'
-    auction = Auction(
-        all_equip=res_lst,
-        equip=[],
-        snapshot=current.strftime("%Y-%m-%dT%H:%M:%S%z")
-    )
     auction.auction_status = JobStatus.E
 
     return (text, dash.no_update, dash.no_update, NO_DISPLAY, NO_DISPLAY,
@@ -1042,11 +1323,7 @@ def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any) -> Any:
     if auction.auction_status != JobStatus.E:
         handle_end_click(ag_restart, reftxt, auction)
 
-    auction = Auction(
-        all_equip=res_lst,
-        equip=[],
-        snapshot=current.strftime("%Y-%m-%dT%H:%M:%S%z")
-    )
+    auction = _new_auction()
 
     return ("Status of the auction: Not started.", DISPLAY_FLEX, NO_DISPLAY,
             NO_DISPLAY, NO_DISPLAY, NO_DISPLAY, [],
@@ -1056,7 +1333,9 @@ def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any) -> Any:
 def initialize_auction(topic: str, snap_name: str, resources: list,
                        materials: list, verbose: int, equip_configs: dict,
                        material_weights: dict[str, float] | None = None,
-                       auction_start_time: datetime.datetime | None = None) -> tuple[str, int]:
+                       auction_start_time: datetime.datetime | None = None,
+                       target_tons: dict[str, Any] | None = None,
+                       preserve_assigned: bool = False) -> tuple[str, int]:
     """
     Starting the auction creation.
 
@@ -1065,6 +1344,11 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
     :param resources: List of interesting resources for the auction.
     :param materials: List of interesting materials for the auction.
     :param verbose: Verbosity level.
+    :param equip_configs: Per-equipment settings keyed by equipment name, such as the available-from time.
+    :param material_weights: Tonnage keyed by auctioned material id.
+    :param auction_start_time: Auction clock start.
+    :param target_tons: Target tonnage keyed by equipment name.
+    :param preserve_assigned: If True, materials assigned to one of the resources only bid to that resource.
     :return: Topic name of the auction and number of agents.
     :rtype: tuple
     """
@@ -1079,6 +1363,7 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
     # Get equipment IDs from site structure
     lres = []
     configs_by_id = {}
+    tons_by_id = {}
 
     for name in resources:
         equip_obj = state.get_site().get_equipment_by_name(name)
@@ -1089,6 +1374,8 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
 
         if name in equip_configs:
             configs_by_id[equip_id] = equip_configs[name]
+        if target_tons and name in target_tons:
+            tons_by_id[str(equip_id)] = target_tons[name]
 
     return create_auction(
         equipments=lres,
@@ -1101,6 +1388,8 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
         equip_configs=configs_by_id,
         auction_start_time=auction_start_time,
         material_weights=material_weights,
+        target_tons=tons_by_id,
+        preserve_assigned=preserve_assigned,
     )
 
 
@@ -1155,68 +1444,17 @@ def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any) 
     auction = Auction.model_validate_json(auction_data)
 
     if selected_tab in auction.resul:
-        jobs = auction.resul[selected_tab]
-        c_defs = KeySearch.search_for_value("TableMappings")
-
-        if c_defs:
-            c_process = list(map(
-                lambda d: {**d, "field": hashlib.sha256(d["headerName"].encode()).hexdigest()[0:5]},
-                c_defs
-            ))
-            row_data = flatten_jobs_and_transform(jobs, c_process)
-            df = pd.DataFrame(row_data)
-
-            return dcc.send_data_frame(
-                df.to_csv,
-                f"{selected_tab}_results.csv",
-                index=False
-            )
+        rows, columns = _result_grid(auction.resul[selected_tab])
+        df = pd.DataFrame(rows, columns=[column["field"] for column in columns])
+        df.columns = [column["headerName"] for column in columns]
+        return dcc.send_data_frame(df.to_csv, f"eq_{selected_tab}_{auction.code}.csv", index=False)
 
     return dash.no_update
 
 
 @app.callback(
-    Output("ag-equipment-configs", "children"),
-    Input("ag-resources", "value"),
-    prevent_initial_call=True
-)
-def update_equipment_inputs(selected_equipments: Any) -> Any:
-    """
-    Dynamically updates the inputs for the selected equipment.
-
-    :param selected_equipments: List of selected equipment names.
-    :return: List of input elements for the selected equipment.
-    :rtype: list
-    """
-    if not selected_equipments:
-        return []
-
-    content = [html.H4("Equipment Specific Configuration:")]
-
-    for equip in selected_equipments:
-        row = html.Div([
-            html.Label(f"Machine: {equip}", style={"fontWeight": "bold", "width": "150px", "display": "inline-block"}),
-
-            html.Label([
-                "Available from ",
-                dcc.Input(
-                    id={'type': 'equip-date', 'index': equip},
-                    type="datetime-local",
-                    style={"margin-right": "20px"}
-                ),
-            ]),
-            html.Hr()
-        ], style={"margin-bottom": "15px", "display": "flex", "alignItems": "center"})
-
-        cast(list[Any], content).append(row)
-
-    return content
-
-@app.callback(
     Output("agp-title", "children"),
     Output("ag-cont_item-matypes", "children"),
-    Output("ag-cont_item-resources", "children"),
-    Output("ag-cont_ass-materials", "children"),
     Output("ag-submit", "children"),
     Output("ag-start", "children"),
     Output("ag-refresh", "children"),
@@ -1236,9 +1474,6 @@ def update_page_localization(lang: str) -> Any:
     return (
         Localization.get_value(translation, "title", "Short term planning"),
         Localization.get_value(translation, "schedule_based_on", "Schedule based on: "),
-        Localization.get_value(translation, "targeted_equipments", "Targeted Equipments: "),
-        Localization.get_value(translation, "include_assigned",
-                               "Include materials/orders assigned to non-targeted resources?: "),
         Localization.get_value(translation, "btn_create", "Create Auction"),
         Localization.get_value(translation, "btn_start", "Start Auction"),
         [html.Span(className="material-symbols-outlined", children="refresh"),
@@ -1264,24 +1499,3 @@ def update_radio_options_localization(lang: str) -> Any:
         {'label': Localization.get_value(translation, "label_materials", "Materials"), 'value': 'Materials'},
         {'label': Localization.get_value(translation, "label_orders", "Orders"), 'value': 'Orders'}
     ]
-
-
-@app.callback(
-    Output("ag-ass-matypes", "options"),
-    Input("lang", "data")
-)
-def update_ass_radio_localization(lang: str) -> Any:
-    """
-    Updates the radio options for the assignment type selection based on the selected language.
-
-    :param lang: Selected language code.
-    :return: List of updated radio options.
-    :rtype: list
-    """
-    translation = Localization.get_translation(lang, translations_key)
-    return [
-        {'label': Localization.get_value(translation, "label_yes", "Yes"), 'value': 'Yes'},
-        {'label': Localization.get_value(translation, "label_no", "No"), 'value': 'No'}
-    ]
-
-#TODO: add performance check?

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class InitialStpDependenciesTest(unittest.TestCase):
-    def test_oss_first_dependencies_and_unselected_fin01_orders(self):
+    def test_oss_first_dependencies_and_fin01_orders(self):
         code = r'''
 import os
 from pathlib import Path
@@ -31,24 +31,27 @@ client = app.server.test_client()
 # This must be the first HTTP request: no prior page layout can register STP.
 r = client.get('/_dash-dependencies')
 assert r.status_code == 200
-output = '..ag-cont_item-materials.children...ag-materials.options...ag-sect3.style...ag-materials.value..'
-assert any(d['output'] == output for d in r.json), 'STP absent from initial dependencies'
+loader = [d for d in r.json if 'equipment-raw-data' in d['output']
+          and any(i['id'] == 'active-equipment-tab' for i in d['inputs'])]
+assert loader, 'STP absent from initial dependencies'
 import dash
 for path in ['/stp', '/ltp', '/lots/create2']:
     assert any(p['path'] == path for p in dash.page_registry.values()), path
     assert client.get(path).status_code == 200, path
+store = {'type': 'equipment-raw-data', 'equipment': 'FIN01'}
+grid = {'type': 'equipment-ag-grid', 'equipment': 'FIN01'}
+last = {'type': 'last-order-dd', 'equipment': 'FIN01'}
 r = client.post('/_dash-update-component', json=dict(
-    output=output,
-    outputs=[dict(id=i, property=p) for i,p in [
-        ('ag-cont_item-materials','children'),('ag-materials','options'),
-        ('ag-sect3','style'),('ag-materials','value')]],
-    inputs=[dict(id='ag-matypes',property='value',value='Orders'),
-            dict(id='ag-resources',property='value',value=['FIN01'])],
-    state=[],changedPropIds=['ag-resources.value']))
+    output=loader[0]['output'],
+    outputs=[[dict(id=store, property='data')],
+             [dict(id=grid, property='columnDefs')], [dict(id=last, property='options')]],
+    inputs=[dict(id='active-equipment-tab', property='data', value='FIN01'),
+            dict(id='ag-matypes', property='value', value='Orders')],
+    state=[[dict(id=store, property='id', value=store)], [dict(id=store, property='data', value=None)]],
+    changedPropIds=['active-equipment-tab.data']))
 assert r.status_code == 200, r.data
-selector = r.json['response']['ag-materials']
-assert {o['value'] for o in selector['options']} == {'order3','order6'}, selector
-assert selector['value'] == [], selector
+rows = next(v['data'] for v in r.json['response'].values() if 'data' in v)
+assert {row['id'] for row in rows} == {'order3', 'order6'}, rows
 '''
         env = os.environ.copy()
         env['STP_TEST_ROOT'] = str(ROOT)

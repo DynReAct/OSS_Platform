@@ -370,8 +370,8 @@ class PlanningData(Model):
     min_due_date: datetime|None = None
     assigned_priority: int = 0
     "sum priority of assigned orders"
-    due_date_delay: timedelta = timedelta()  # Currently only tracked in global ProductionPlanning object (for the whole process stage)
-    #"Aggregated delay over all orders"
+    due_date_delay: timedelta = timedelta()
+    "Aggregated delay over all orders"
 
 
 P = TypeVar("P", bound=PlanningData)

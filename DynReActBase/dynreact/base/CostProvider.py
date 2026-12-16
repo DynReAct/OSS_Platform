@@ -77,11 +77,9 @@ class CostProvider:
         Returns:
                 a production planning instance
         """
-        #plants = [p for p in self._site.plants if p.process == process]
         plant_ids = list(targets.target_weight.keys())
         plants = {p.id: p for p in self._site.equipment if p.process == process and p.id in plant_ids}
         track_structure: bool = targets.material_weights is not None and len(targets.material_weights) > 0
-        target_structure = targets.material_weights if track_structure else None
         main_category: MaterialCategory|None = ModelUtils.main_category_for_targets(targets.material_weights, self._site.material_categories) if track_structure else None
         order_assignments = {o: ass for o, ass in assignments.items() if ass.equipment in plant_ids}
         unassigned = {o: ass for o, ass in assignments.items() if ass.equipment < 0}
@@ -93,17 +91,29 @@ class CostProvider:
                                                 main_category=main_category.id if main_category is not None else None,
                                                 orders_custom_priority=orders_custom_priority, order_times=order_times,
                                                 previous_order=previous_orders.get(plant.id) if previous_orders is not None else None, **kwargs) for plant in plants.values()}
+        return self.evaluate_process_planning(process, order_assignments, status, lots, order_times, targets, snapshot, total_priority=total_priority,
+                                                orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, previous_orders=previous_orders,
+                                                shifts=shifts, **kwargs)
+
+
+    def evaluate_process_planning(self, process: str, order_assignments: Mapping[str, OrderAssignment], status: Mapping[int, EquipmentStatus],  
+                                   lots: Mapping[int, Sequence[Lot]], order_times: Mapping[str, tuple[datetime, datetime]],
+                                   targets: ProductionTargets,
+                                   snapshot: Snapshot, total_priority: int|None = None, 
+                                   orders_custom_priority: Mapping[str, int]|None=None, orders_custom_due_dates: Mapping[str, datetime]|None = None,
+                                   previous_orders: Mapping[int, str]|None = None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None, **kwargs) -> ProductionPlanning:
         optimization_end: datetime = max([targets.period[1]] + [e for s, e in order_times.values()])
         total_delay = None
         if shifts is not None:
             total_delay = sum([s.planning.due_date_delay for s in status.values()], start=timedelta())
-            for empty_ass in unassigned.values():
+            unassigned = [ass for ass in order_assignments.values() if ass.equipment < 0]
+            for empty_ass in unassigned:
                 o_id = empty_ass.order
                 due_date = orders_custom_due_dates[o_id] if orders_custom_due_dates is not None and o_id in orders_custom_due_dates else snapshot.get_order(o_id, do_raise=True).due_date
                 if due_date is not None and due_date < optimization_end:
                     if due_date < targets.period[0]:  # avoid super large impact of very old dates or maybe even erroneous data
                         due_date = targets.period[0]
-                    total_delay += optimization_end - due_date
+                    total_delay += (optimization_end - due_date)
         # calc total prio only first time
         if total_priority is None:
             total_priority = 0
@@ -115,8 +125,10 @@ class CostProvider:
                     total_priority += my_prio
             else:
                 total_priority = sum(snapshot.get_order(order_id, do_raise=True).priority for order_id in order_assignments)
+        track_structure: bool = targets.material_weights is not None and len(targets.material_weights) > 0
+        target_structure = targets.material_weights if track_structure else None
         return ProductionPlanning(process=process, order_assignments=order_assignments, equipment_status=status,
-                                  target_structure=target_structure, total_priority=total_priority, total_delay=total_delay, previous_orders=previous_orders, lots=lots)
+                                    target_structure=target_structure, total_priority=total_priority, total_delay=total_delay or timedelta(), previous_orders=previous_orders, lots=lots)
 
 
     def update_transition_costs(self, plant: Equipment, current: Order, next: Order, status: EquipmentStatus, snapshot: Snapshot,

@@ -370,8 +370,9 @@ class LotsOptimizationAlgo:
         return start_orders
 
     def heuristic_solution(self, process: str, snapshot: Snapshot, planning_horizon: timedelta, costs: CostProvider, snapshot_provider: SnapshotProvider,
-                           targets: ProductionTargets, orders: list[str], start_orders: dict[int, str]|None=None, orders_custom_priority: dict[str, int]|None=None,
-                           previous_orders: dict[int, str]|None=None) -> tuple[ProductionPlanning, ProductionTargets]:
+                           targets: ProductionTargets, orders: Sequence[str], start_orders: Mapping[int, str]|None=None, orders_custom_priority: Mapping[str, int]|None=None,
+                           orders_custom_due_dates: Mapping[str, datetime]|None=None,
+                           previous_orders: Mapping[int, str]|None=None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None) -> tuple[ProductionPlanning, ProductionTargets]:
         """
         If orders is not specified, this method will only consider as many orders for scheduling as are required to
         fulfill the targets per plant. Otherwise unassigned orders may occur.
@@ -465,14 +466,15 @@ class LotsOptimizationAlgo:
             unassigned: Sequence[str] = (o for o in orders if o not in order_assignments)
             order_assignments.update(
                 {order: OrderAssignment(order=order, equipment=-1, lot="", lot_idx=-1) for order in unassigned})
-        planning = costs.evaluate_order_assignments(process, order_assignments, targets=targets, snapshot=snapshot,
-                                                    orders_custom_priority=orders_custom_priority, previous_orders=previous_orders)
+        planning = costs.evaluate_order_assignments(process, order_assignments, targets=targets, snapshot=snapshot, orders_custom_priority=orders_custom_priority, 
+                                                    orders_custom_due_dates=orders_custom_due_dates, previous_orders=previous_orders, shifts=shifts)
         return planning, targets
 
 
     def due_dates_solution(self, process: str, snapshot: Snapshot, planning_horizon: timedelta, costs: CostProvider,
-                           targets: ProductionTargets|None = None, orders: list[str] | None = None,
-                           include_inactive_lots: bool=False, previous_orders: dict[int, str]|None=None) -> tuple[ProductionPlanning, ProductionTargets]:
+                           targets: ProductionTargets|None = None, orders: list[str] | None = None,  orders_custom_priority: Mapping[str, int]|None=None,
+                           orders_custom_due_dates: Mapping[str, datetime]|None=None,
+                           include_inactive_lots: bool=False, previous_orders: dict[int, str]|None=None, shifts: Mapping[int, Sequence[PlannedWorkingShift]]|None=None) -> tuple[ProductionPlanning, ProductionTargets]:
         """
         If orders is not specified, this method will only consider as many orders for scheduling as are required to
         fulfill the targets per plant. Otherwise unassigned orders may occur.
@@ -486,7 +488,9 @@ class LotsOptimizationAlgo:
         """
         if targets is None:  # TODO long term planning targets?
             _, targets = self.snapshot_solution(process, snapshot, planning_horizon, None, include_inactive_lots=include_inactive_lots)
-        orders_sorted: list[Order] = sorted([o for o in snapshot.orders if o.due_date is not None and (orders is None or o.id in orders)], key=lambda order: order.due_date)
+        orders_custom_due_dates = orders_custom_due_dates or {}
+        orders_sorted: list[Order] = sorted([o for o in snapshot.orders if (o.due_date is not None or o.id in orders_custom_due_dates) and 
+                                             (orders is None or o.id in orders)], key=lambda order: orders_custom_due_dates.get(order.id, order.due_date) )
         #assignments: dict[str, OrderAssignment] = {}
         assignments: dict[str, int] = {}
         plant_weights: dict[int, float] = {}
@@ -517,7 +521,8 @@ class LotsOptimizationAlgo:
         if orders is not None:
             unassigned: Sequence[str] = (order for order in orders if order not in assignments)
             order_assignments.update({order: OrderAssignment(order=order, equipment=-1, lot="", lot_idx=-1) for order in unassigned})
-        planning = costs.evaluate_order_assignments(process, order_assignments, targets=targets, snapshot=snapshot, previous_orders=previous_orders)
+        planning = costs.evaluate_order_assignments(process, order_assignments, targets=targets, snapshot=snapshot, previous_orders=previous_orders,
+                                                    orders_custom_priority=orders_custom_priority, orders_custom_due_dates=orders_custom_due_dates, shifts=shifts)
         return planning, targets
 
     def create_instance(self, process: str, snapshot: Snapshot, cost_provider: CostProvider,

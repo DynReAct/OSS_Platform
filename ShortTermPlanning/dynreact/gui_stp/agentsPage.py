@@ -1438,10 +1438,13 @@ def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any) 
     :param auction_data: Stored auction data.
     :return: CSV download data.
     """
-    if not selected_tab or not auction_data:
+    if not auction_data:
         return dash.no_update
 
     auction = Auction.model_validate_json(auction_data)
+    # Until a tab is clicked the first equipment is the one on screen.
+    if selected_tab not in auction.resul and auction.resul:
+        selected_tab = next(iter(auction.resul))
 
     if selected_tab in auction.resul:
         rows, columns = _result_grid(auction.resul[selected_tab])

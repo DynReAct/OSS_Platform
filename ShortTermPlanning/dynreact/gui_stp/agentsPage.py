@@ -238,7 +238,12 @@ def random_letters(length: int) -> Any:
     """
     return ''.join(random.choices(string.ascii_lowercase, k=length))
 
-def _result_grid(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
+def _text(tr: dict[str, str] | None, key: str, default: str, **values: Any) -> str:
+    """Translated text of the page, with the given values filled in."""
+    return Localization.get_value(tr, key, default).format(**values)
+
+
+def _result_grid(jobs: list[dict], tr: dict[str, str] | None = None) -> tuple[list[dict], list[dict]]:
     """
     Build the rows and columns of the results table of one equipment.
 
@@ -246,6 +251,7 @@ def _result_grid(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
     assignment and one per property of the order.
 
     :param list jobs: Results of the equipment, as recorded by the LOG.
+    :param dict tr: Translations of the page, None for English.
     :return: Rows and column definitions for the AG Grid.
     :rtype: tuple
     """
@@ -273,26 +279,29 @@ def _result_grid(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
         {"field": "due_date", "headerName": "Due Date", "filter": "agDateColumnFilter"},
         {"field": "priority", "headerName": "Priority", "filter": NUMBER_FILTER},
     ]
+    for column in columns:
+        column["headerName"] = _text(tr, "res_" + column["field"], column["headerName"])
     for key in dict.fromkeys(key for row in rows for key in row["_costs"]):
         columns.append({"field": "cost_" + key, "headerName": key, "filter": NUMBER_FILTER})
     columns += _column_defs("Orders", rows)[len(BASE_COLUMNS["Orders"]):]
     return rows, columns
 
 
-def make_ag_grid_for_equipment(equipment_id: Any, jobs: Any) -> Any:
+def make_ag_grid_for_equipment(equipment_id: Any, jobs: Any, tr: dict[str, str] | None = None) -> Any:
     """
     Render the results table of one equipment with its download button.
 
     :param equipment_id: Current equipment.
     :param jobs: Array of results(dict) with job information.
+    :param tr: Translations of the page, None for English.
 
     :return: HTML layout operated by the UI.
     :rtype: dash.html.Div
     """
-    rows, columns = _result_grid(jobs)
+    rows, columns = _result_grid(jobs, tr)
     return html.Div([
         html.Div([
-            html.Button("Download Equipment CSV", id="download-btn", className="dynreact-button"),
+            html.Button(_text(tr, "btn_download", "Download Equipment CSV"), id="download-btn", className="dynreact-button"),
         ], style={
             "display": "flex",
             "justifyContent": "flex-end",  # aligns button to the right
@@ -364,16 +373,18 @@ def _property_field(key: str) -> str:
     return "prop_" + key.replace(".", "_")
 
 
-def _column_defs(matype: str, rows: list[dict]) -> list[dict]:
+def _column_defs(matype: str, rows: list[dict], tr: dict[str, str] | None = None) -> list[dict]:
     """
     Build the grid columns: the base columns of the mode followed by one column per property found in the rows.
 
     :param str matype: Either Orders or Materials.
     :param list rows: Rows of the grid, with their properties under the _props key.
+    :param dict tr: Translations of the page, None for English.
     :return: Column definitions for the AG Grid.
     :rtype: list
     """
-    columns = [dict(column) for column in BASE_COLUMNS[matype]]
+    columns = [{**column, "headerName": _text(tr, f"col_{matype.lower()}_{column['field']}", column["headerName"])}
+               for column in BASE_COLUMNS[matype]]
     columns[0].update({"pinned": True, "checkboxSelection": True, "headerCheckboxSelection": True})
     keys = list(dict.fromkeys(key for row in rows for key in row.get("_props", [])))
     for key in keys:
@@ -394,7 +405,8 @@ def _coils_by_equipment_order(snapshot: Snapshot, equipment_ids: set[int]) -> di
     return groups
 
 
-def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str) -> list[dict]:
+def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
+                        tr: dict[str, str] | None = None) -> list[dict]:
     """
     Compute the grid rows of one equipment tab.
 
@@ -456,7 +468,7 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str) ->
                 "allowed_equipment": ", ".join(
                     e.name_short for e in (site.get_equipment(eid) for eid in order.allowed_equipment) if e is not None),
                 **lot_times(group),
-                "uncomplete_order": "Yes" if coils_per_order[order_id] > len(group) else "",
+                "uncomplete_order": _text(tr, "yes", "Yes") if coils_per_order[order_id] > len(group) else "",
                 **{_property_field(k): v for k, v in props.items()},
                 "_props": list(props), "source_equipment": equipment_name, "_mode": matype,
             })
@@ -641,7 +653,7 @@ def make_equipment_tab(equipment_name: str) -> Any:
 
     top_controls = html.Div([
         html.Div([
-            html.Span("Last order: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            html.Span("Last order: ", id={"type": "last-order-label", "equipment": equipment_name}, style={"marginRight": "10px", "fontWeight": "bold"}),
             dcc.Dropdown(
                 id={"type": "last-order-dd", "equipment": equipment_name},
                 options=[],
@@ -649,7 +661,7 @@ def make_equipment_tab(equipment_name: str) -> Any:
             )
         ], style={"display": "inline-block", "marginRight": "30px"}),
         html.Div([
-            html.Span("Available from: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            html.Span("Available from: ", id={"type": "start-time-label", "equipment": equipment_name}, style={"marginRight": "10px", "fontWeight": "bold"}),
             dcc.Input(
                 id={"type": "start-time-input", "equipment": equipment_name},
                 type="datetime-local",
@@ -658,7 +670,7 @@ def make_equipment_tab(equipment_name: str) -> Any:
             )
         ], style={"display": "inline-block", "marginRight": "30px"}),
         html.Div([
-            html.Span("Target Tons: ", style={"marginRight": "10px", "fontWeight": "bold"}),
+            html.Span("Target Tons: ", id={"type": "target-tons-label", "equipment": equipment_name}, style={"marginRight": "10px", "fontWeight": "bold"}),
             dcc.Input(
                 id={"type": "target-tons-input", "equipment": equipment_name},
                 type="number",
@@ -888,9 +900,11 @@ def clear_selections(selected_process: Any, matype: Any, checkbox_ids: Any) -> A
     Input('ag-matypes', 'value'),
     State({"type": "equipment-raw-data", "equipment": ALL}, "id"),
     State({"type": "equipment-raw-data", "equipment": ALL}, "data"),
+    State("lang", "data"),
     prevent_initial_call="initial_duplicate",
 )
-def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, existing_rows: Any) -> Any:
+def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, existing_rows: Any,
+                               lang: str | None = None) -> Any:
     """
     Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode.
 
@@ -898,6 +912,7 @@ def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, 
     :param str matype: Either Orders or Materials.
     :param list raw_data_ids: Pattern-matched ids of the raw-data stores.
     :param list existing_rows: Current rows held by each raw-data store.
+    :param str lang: Selected language code.
     :return: Tuple of raw-data, grid columns and last-order options, one entry per equipment.
     :rtype: tuple
     """
@@ -909,8 +924,9 @@ def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, 
         return no_updates, no_updates, no_updates
 
     _, _, snapshot = _get_page_context()
-    row_data = _rows_for_equipment(snapshot, active_tab, matype) if snapshot is not None else []
-    columns = _column_defs(matype, row_data)
+    tr = Localization.get_translation(lang, translations_key)
+    row_data = _rows_for_equipment(snapshot, active_tab, matype, tr) if snapshot is not None else []
+    columns = _column_defs(matype, row_data, tr)
     options = [{"label": str(row["id"]), "value": str(row["id"])} for row in row_data]
 
     def for_active(value: Any) -> list:
@@ -1003,13 +1019,14 @@ def update_grid_logic(last_order_id: Any, schedule_checkbox_val: Any, raw_data: 
     State('auction-store', 'data'),
     State('preserve-assigned', 'value'),
     State('ag-clock-start', 'value'),
+    State('lang', 'data'),
     prevent_initial_call=True
 )
 def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_end: Any, ag_restart: Any,
                            reftxt: Any, matype: Any, checkbox_values: Any, checkbox_ids: Any, all_selected_rows: Any,
                            start_time_values: Any, start_time_ids: Any, target_tons_values: Any,
                            target_tons_ids: Any, auction_data: Any, preserve_assigned: Any,
-                           auction_start: str | None = None) -> Any:
+                           auction_start: str | None = None, lang: str | None = None) -> Any:
     """
     Handles all auction-related actions based on button clicks.
 
@@ -1030,14 +1047,17 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
     :param auction_data: Stored auction data.
     :param preserve_assigned: Value of the Preserve assigned orders checkbox.
     :param auction_start: Auction clock start.
+    :param lang: Selected language code.
     :return: Tuple with updated UI states and data.
     :rtype: tuple
     """
     auction = Auction.model_validate_json(auction_data) if auction_data else _new_auction()
     triggered_id = ctx.triggered_id
+    tr = Localization.get_translation(lang, translations_key)
 
     if triggered_id == 'ag-submit' and len(reftxt or "") < 6:
-        text = f'Auction cannot be created: Reference must be larger than 5 characters: {reftxt or ""}'
+        text = _text(tr, "msg_short_reference",
+                     "Auction cannot be created: Reference must be larger than 5 characters: {ref}", ref=reftxt or "")
         return (text,) + (dash.no_update,) * 8
     if triggered_id == 'ag-submit':
         plnts = _get_targeted_from_checkboxes(checkbox_values, checkbox_ids)
@@ -1051,25 +1071,26 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
             ag_create, reftxt, matype, selected, plnts, auction,
             {eq: tons for eq, tons in target_tons.items() if eq in plnts},
             {eq: start for eq, start in start_times.items() if eq in plnts and start is not None},
-            bool(preserve_assigned), _normalize_start_time_value(auction_start),
+            bool(preserve_assigned), _normalize_start_time_value(auction_start), tr,
         )
     # The auction keeps the reference it was created with, even if the field is edited afterwards.
     reftxt = auction.code or reftxt
     if triggered_id == 'ag-start':
-        return handle_start_click(ag_start, reftxt, auction)
+        return handle_start_click(ag_start, reftxt, auction, tr)
     elif triggered_id == 'ag-refresh':
-        return handle_refresh_click(ag_refresh, reftxt, auction)
+        return handle_refresh_click(ag_refresh, reftxt, auction, tr)
     elif triggered_id == 'ag-end':
-        return handle_end_click(ag_end, reftxt, auction)
+        return handle_end_click(ag_end, reftxt, auction, tr)
     elif triggered_id == 'ag-restart':
-        return handle_restart_click(ag_restart, reftxt, auction)
+        return handle_restart_click(ag_restart, reftxt, auction, tr)
 
     return dash.no_update
 
 
 def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[tuple[str, str]], plnts: list[str],
                         auction: Auction, target_tons: dict[str, Any], start_times: dict[str, datetime.datetime],
-                        preserve_assigned: bool = False, auction_start: datetime.datetime | None = None) -> Any:
+                        preserve_assigned: bool = False, auction_start: datetime.datetime | None = None,
+                        tr: dict[str, str] | None = None) -> Any:
     """
     Handles the logic when the 'Create Auction' button is clicked.
 
@@ -1083,16 +1104,17 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[
     :param start_times: Available-from time keyed by scheduled equipment name.
     :param preserve_assigned: If True, materials assigned to a scheduled equipment only bid to that equipment.
     :param auction_start: Auction clock start.
+    :param tr: Translations of the page, None for English.
     :return: Tuple containing the auction status message, styling options,
              tabs, and serialized auction.
     :rtype: tuple
     """
     current, _, snapshot = _get_page_context()
     if snapshot is None or current is None:
-        text = "No active snapshot is available to resolve the selection."
+        text = _text(tr, "msg_no_snapshot", "No active snapshot is available to resolve the selection.")
         return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
     if not plnts:
-        text = "Select at least one equipment to schedule."
+        text = _text(tr, "msg_no_equipment", "Select at least one equipment to schedule.")
         return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
 
     snpshot = cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -1121,27 +1143,29 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[
         # Delay to allow auction agents to launch
         time.sleep(len(plnts) + 5)
 
-        text = (f'The auction {reftxt} involving {len(plnts)} resource(s) and '
-                f'{len(os_mats)} {matype} is being created now. '
-                f'Button clicked {ag_create} times.')
+        text = _text(tr, "msg_created", "The auction {ref} involving {resources} resource(s) and {count} {matype} "
+                     "is being created now. Button clicked {clicks} times.",
+                     ref=reftxt, resources=len(plnts), count=len(os_mats),
+                     matype=_text(tr, "label_" + matype.lower(), matype), clicks=ag_create)
         auction.helper_text = text
 
         return (text, NO_DISPLAY, DISPLAY_FLEX, dash.no_update, DISPLAY_FLEX,
                 DISPLAY_FLEX, dash.no_update, auction.model_dump_json(), dash.no_update)
     except Exception as e:
-        text = f'An error occurred: {e}'
+        text = _text(tr, "msg_error", "An error occurred: {error}", error=e)
         return (text, dash.no_update, dash.no_update, dash.no_update,
                 dash.no_update, dash.no_update, dash.no_update,
                 dash.no_update, dash.no_update)
 
 
-def handle_start_click(ag_start: Any, reftxt: Any, auction: Any) -> Any:
+def handle_start_click(ag_start: Any, reftxt: Any, auction: Any, tr: dict[str, str] | None = None) -> Any:
     """
     Handles the logic when the 'Start' button is clicked.
 
     :param ag_start: Number of clicks on the Start button.
     :param reftxt: Topic under which the auction will take place.
     :param auction: Current auction object.
+    :param tr: Translations of the page, None for English.
     :return: Tuple containing the auction status message, styling options,
              and current results.
     :rtype: tuple
@@ -1179,24 +1203,26 @@ def handle_start_click(ag_start: Any, reftxt: Any, auction: Any) -> Any:
             delete_topics(topics=[genauction(reftxt)])
         except Exception as cleanup_error:
             print(f"Could not clean failed auction {reftxt}: {cleanup_error}")
-        text = (f'The auction {reftxt} failed to start, please create a new '
-                f'auction with a different name')
+        text = _text(tr, "msg_start_failed",
+                     "The auction {ref} failed to start, please create a new auction with a different name",
+                     ref=reftxt)
         auction.helper_text = text
         return (text, DISPLAY_FLEX, NO_DISPLAY, NO_DISPLAY, NO_DISPLAY,
                 dash.no_update, dash.no_update, auction.model_dump_json(), dash.no_update)
 
-    text = 'Auction effectively started.'
+    text = _text(tr, "msg_started", "Auction effectively started.")
     auction.helper_text = text
     return (text, dash.no_update, NO_DISPLAY, DISPLAY_FLEX, DISPLAY_FLEX,
             NO_DISPLAY, dash.no_update, auction.model_dump_json(), dash.no_update)
 
-def handle_refresh_click(ag_refresh: Any, reftxt: Any, auction: Any) -> Any:
+def handle_refresh_click(ag_refresh: Any, reftxt: Any, auction: Any, tr: dict[str, str] | None = None) -> Any:
     """
     Handles the logic when the 'Refresh' button is clicked.
 
     :param ag_refresh: Number of clicks on the Refresh button.
     :param reftxt: Topic under which the auction will take place.
     :param auction: Current auction object.
+    :param tr: Translations of the page, None for English.
     :return: Tuple containing the auction status message, styling options,
              and current results.
     :rtype: tuple
@@ -1234,8 +1260,8 @@ def handle_refresh_click(ag_refresh: Any, reftxt: Any, auction: Any) -> Any:
         for equipment_id in auction.resul.keys():
             tabs.append(dcc.Tab(label=equipment_id, value=equipment_id))
 
-    text = (f'Updated results {ag_refresh} times, last results update '
-            f'{datetime.datetime.now()}.')
+    text = _text(tr, "msg_refreshed", "Updated results {clicks} times, last results update {time}.",
+                 clicks=ag_refresh, time=datetime.datetime.now())
     auction.helper_text = text
 
     return (text, dash.no_update, dash.no_update, dash.no_update,
@@ -1243,13 +1269,14 @@ def handle_refresh_click(ag_refresh: Any, reftxt: Any, auction: Any) -> Any:
             auction.model_dump_json(), dash.no_update)
 
 
-def handle_end_click(ag_end: Any, reftxt: Any, auction: Any) -> Any:
+def handle_end_click(ag_end: Any, reftxt: Any, auction: Any, tr: dict[str, str] | None = None) -> Any:
     """
     Handles the logic when the 'End' button is clicked.
 
     :param ag_end: Number of clicks on the End button.
     :param reftxt: Topic under which the auction will take place.
     :param auction: Current auction object.
+    :param tr: Translations of the page, None for English.
     :return: Tuple containing the auction status message, styling options,
              and current results.
     :rtype: tuple
@@ -1302,30 +1329,32 @@ def handle_end_click(ag_end: Any, reftxt: Any, auction: Any) -> Any:
     sleep(SMALL_WAIT, producer=producer, verbose=VB)
 
     # The results stay on screen until Restart.
-    text = f'Auction ended on {datetime.datetime.now()}, you may now refresh the page.'
+    text = _text(tr, "msg_ended", "Auction ended on {time}, you may now refresh the page.",
+                 time=datetime.datetime.now())
     auction.auction_status = JobStatus.E
 
     return (text, dash.no_update, dash.no_update, NO_DISPLAY, NO_DISPLAY,
             DISPLAY_FLEX, dash.no_update, auction.model_dump_json(), dash.no_update)
 
 
-def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any) -> Any:
+def handle_restart_click(ag_restart: Any, reftxt: Any, auction: Any, tr: dict[str, str] | None = None) -> Any:
     """
     Handles the logic when the 'Restart' button is clicked.
 
     :param ag_restart: Number of clicks on the Restart button.
     :param reftxt: Topic under which the auction will take place.
     :param auction: Current auction object.
+    :param tr: Translations of the page, None for English.
     :return: Tuple containing the auction status message, styling options,
              and current results.
     :rtype: tuple
     """
     if auction.auction_status != JobStatus.E:
-        handle_end_click(ag_restart, reftxt, auction)
+        handle_end_click(ag_restart, reftxt, auction, tr)
 
     auction = _new_auction()
 
-    return ("Status of the auction: Not started.", DISPLAY_FLEX, NO_DISPLAY,
+    return (_text(tr, "status_not_started", "Status of the auction: Not started."), DISPLAY_FLEX, NO_DISPLAY,
             NO_DISPLAY, NO_DISPLAY, NO_DISPLAY, [],
             auction.model_dump_json(), False)
 
@@ -1396,46 +1425,52 @@ def initialize_auction(topic: str, snap_name: str, resources: list,
 @app.callback(
     Output('tab-content', 'children'),
     Input('tabs', 'value'),
-    Input('auction-store', 'data')
+    Input('auction-store', 'data'),
+    Input('lang', 'data')
 )
-def render_tab_content(selected_tab: Any, auction_data: Any) -> Any:
+def render_tab_content(selected_tab: Any, auction_data: Any, lang: str | None = None) -> Any:
     """
     Renders content for the selected results tab.
 
     :param selected_tab: The selected tab value.
     :param auction_data: Stored auction data.
+    :param lang: Selected language code.
     :return: HTML content for the tab.
     :rtype: dash.html.Div
     """
+    tr = Localization.get_translation(lang, translations_key)
+    no_results = html.Div(_text(tr, "no_results", "No results available yet."))
     if not auction_data:
-        return html.Div("No results available yet.")
+        return no_results
 
     auction = Auction.model_validate_json(auction_data)
     if selected_tab not in auction.resul and auction.resul:
         selected_tab = next(iter(auction.resul))
     if not selected_tab:
-        return html.Div("No results available yet.")
+        return no_results
 
     if selected_tab in auction.resul:
         jobs = auction.resul[selected_tab]
-        return make_ag_grid_for_equipment(selected_tab, jobs)
+        return make_ag_grid_for_equipment(selected_tab, jobs, tr)
 
-    return html.Div("No results for this equipment.")
+    return html.Div(_text(tr, "no_results_equipment", "No results for this equipment."))
 
 @app.callback(
     Output("download-csv", "data"),
     Input("download-btn", "n_clicks"),
     State('tabs', 'value'),
     State('auction-store', 'data'),
+    State('lang', 'data'),
     prevent_initial_call=True
 )
-def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any) -> Any:
+def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any, lang: str | None = None) -> Any:
     """
     Handles CSV download for the selected equipment.
 
     :param n_clicks: Number of button clicks.
     :param selected_tab: The selected tab value.
     :param auction_data: Stored auction data.
+    :param lang: Selected language code.
     :return: CSV download data.
     """
     if not auction_data:
@@ -1447,7 +1482,7 @@ def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any) 
         selected_tab = next(iter(auction.resul))
 
     if selected_tab in auction.resul:
-        rows, columns = _result_grid(auction.resul[selected_tab])
+        rows, columns = _result_grid(auction.resul[selected_tab], Localization.get_translation(lang, translations_key))
         df = pd.DataFrame(rows, columns=[column["field"] for column in columns])
         df.columns = [column["headerName"] for column in columns]
         return dcc.send_data_frame(df.to_csv, f"eq_{selected_tab}_{auction.code}.csv", index=False)
@@ -1463,13 +1498,22 @@ def download_equipment_csv(n_clicks: Any, selected_tab: Any, auction_data: Any) 
     Output("ag-refresh", "children"),
     Output("ag-end", "children"),
     Output("ag-restart", "children"),
-    Input("lang", "data")
+    Output("ag-ref-label", "children"),
+    Output("ag-clock-label", "children"),
+    Output("ag-process-label", "children"),
+    Output("ag-h2section-status", "children"),
+    Output("preserve-assigned", "options"),
+    Output("ag-status", "children", allow_duplicate=True),
+    Input("lang", "data"),
+    State("auction-store", "data"),
+    prevent_initial_call="initial_duplicate",
 )
-def update_page_localization(lang: str) -> Any:
+def update_page_localization(lang: str, auction_data: Any = None) -> Any:
     """
     Updates the static text elements on the page based on the selected language.
 
     :param lang: Selected language code.
+    :param auction_data: Stored auction data; the status is only translated before an auction is created.
     :return: List of updated text elements.
     :rtype: list
     """
@@ -1482,8 +1526,41 @@ def update_page_localization(lang: str) -> Any:
         [html.Span(className="material-symbols-outlined", children="refresh"),
          " " + Localization.get_value(translation, "btn_refresh", "Refresh Results")],
         Localization.get_value(translation, "btn_end", "End Auction"),
-        Localization.get_value(translation, "btn_restart", "Restart")
+        Localization.get_value(translation, "btn_restart", "Restart"),
+        Localization.get_value(translation, "reference", "Reference Name:"),
+        Localization.get_value(translation, "clock_start", "Auction clock start (optional)"),
+        Localization.get_value(translation, "process", "Process:"),
+        Localization.get_value(translation, "status", "Status"),
+        [{"label": " " + Localization.get_value(translation, "preserve_assigned", "Preserve assigned orders"),
+          "value": "preserve"}],
+        dash.no_update if auction_data else
+        Localization.get_value(translation, "status_not_started", "Status of the auction: Not started."),
     )
+
+
+@app.callback(
+    Output({"type": "schedule-checkbox", "equipment": ALL}, "options"),
+    Output({"type": "last-order-label", "equipment": ALL}, "children"),
+    Output({"type": "start-time-label", "equipment": ALL}, "children"),
+    Output({"type": "target-tons-label", "equipment": ALL}, "children"),
+    Input("lang", "data"),
+    State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
+)
+def update_equipment_localization(lang: str, checkbox_ids: Any) -> Any:
+    """
+    Updates the labels of the equipment tabs based on the selected language.
+
+    :param lang: Selected language code.
+    :param checkbox_ids: Pattern-matched ids of the schedule checkboxes, one per equipment.
+    :return: Tuple of checkbox options and label texts, one entry per equipment.
+    :rtype: tuple
+    """
+    translation = Localization.get_translation(lang, translations_key)
+    options = [{"label": " " + Localization.get_value(translation, "schedule_equipment", "Schedule equipment"),
+                "value": "scheduled"}]
+    texts = [Localization.get_value(translation, key, default) for key, default in
+             (("last_order", "Last order: "), ("available_from", "Available from: "), ("target_tons", "Target Tons: "))]
+    return [options for _ in checkbox_ids], *([text for _ in checkbox_ids] for text in texts)
 
 @app.callback(
     Output("ag-matypes", "options"),

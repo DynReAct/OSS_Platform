@@ -1,7 +1,10 @@
-import requests
+import json
+from pathlib import Path
 
 
 class Localization:
+
+    _locale_dir = Path(__file__).parent / "assets" / "locale"
 
     # Keys from outer to inner: language code, page code, item
     _languages: dict[str, dict[str, dict[str, str]]] = {}
@@ -11,11 +14,9 @@ class Localization:
         if lang is None or lang == "en":  # use defaults
             return None
         if lang not in Localization._languages:
-            # FIXME hardcoded path
-            dictionary_path = "http://localhost:8050/dash/assets/locale/" + lang + ".json"
-            response: requests.Response = requests.get(dictionary_path)
-            dictionary = response.json()
-            Localization._languages[lang] = dictionary
+            dictionary_path = Localization._locale_dir / (lang + ".json")
+            Localization._languages[lang] = json.loads(dictionary_path.read_text(encoding="utf-8")) \
+                if dictionary_path.is_file() else {}
         all_translations = Localization._languages.get(lang)
         return all_translations.get(page_code) if all_translations is not None else None
 

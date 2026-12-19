@@ -50,7 +50,7 @@ jobs:
             tail -n 25 ruff-report.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ruff-report
           path: ruff-report.txt
@@ -92,7 +92,7 @@ jobs:
               print("### Short-Term Planning coverage")
               print(f"| Line | Branch | Gate |\n|---|---|---|\n| {line:.1f} % | {branch:.1f} % | {os.environ['STP_COVERAGE_MIN']} % |")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: stp-test-reports
@@ -124,7 +124,7 @@ jobs:
             --cov=MidTermPlanning/dynreact --cov=LongTermPlanning/dynreact \
             --cov-report=term --cov-report=xml:reports/platform-coverage.xml \
             --junitxml=reports/platform-junit.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: platform-test-reports
@@ -148,7 +148,7 @@ jobs:
       - name: Run tests
         working-directory: DynReActService
         run: python -m pytest -q -p no:cacheprovider tests/integrationtests/test_health.py --junitxml=../reports/service-health-junit.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: service-health-reports

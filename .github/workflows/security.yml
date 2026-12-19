@@ -63,7 +63,7 @@ jobs:
         run: |
           cyclonedx-py environment /tmp/pkgenv/bin/python \
             --output-format JSON --output-file reports/${{ matrix.package }}-sbom.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: supply-chain-${{ matrix.package }}
@@ -88,7 +88,7 @@ jobs:
         run: |
           bandit -r . -x ./.git,./.devcontainer,'*/tests/*' -f json -o bandit-report.json --exit-zero
           bandit -r . -x ./.git,./.devcontainer,'*/tests/*' --severity-level high --confidence-level high -q
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: code-security-reports

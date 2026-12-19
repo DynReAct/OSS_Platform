@@ -1,0 +1,56 @@
+# Optional monitoring and alerting stack for a DynReAct deployment.
+# Start with:  docker compose --env-file observability.env up -d
+# It only reads from the platform (HTTP scraping and Kafka metadata); it does
+# not change the behaviour of any DynReAct service.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: [--config.file=/etc/alertmanager/alertmanager.yml]
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+    ports: ["9093:9093"]
+    restart: unless-stopped
+
+  blackbox:
+    # Probes the /health endpoints (liveness and readiness).
+    image: prom/blackbox-exporter:v0.27.0
+    restart: unless-stopped
+
+  kafka-exporter:
+    # Broker availability, topic catalogue and consumer-group lag of the
+    # short-term planning (auction) messaging.
+    image: danielqsj/kafka-exporter:v1.9.0
+    command: ["--kafka.server=${KAFKA_BOOTSTRAP:?set KAFKA_BOOTSTRAP}"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    secrets: [grafana_admin_password]
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    restart: unless-stopped
+
+secrets:
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password   # not under version control
+
+volumes:
+  prometheus-data:
+  grafana-data:

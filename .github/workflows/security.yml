@@ -1,0 +1,95 @@
+# Software supply-chain and secret-hygiene checks for the DynReAct OSS platform.
+#
+# Runs on every pull request, on pushes to main and weekly, so that newly
+# published vulnerabilities in unchanged dependencies are also detected.
+#   - pip-audit       known vulnerabilities (PyPI advisory / OSV) in each package's requirements
+#   - cyclonedx-py    Software Bill of Materials (SBOM, CycloneDX JSON) per package
+#   - bandit          static security analysis of the Python sources
+#   - detect-secrets  credentials accidentally committed to the repository
+# Only GitHub-maintained actions are used; scanning tools are installed from
+# PyPI at pinned versions. Reports are kept as build artifacts and summarized
+# in the job summary.
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: Dependency audit and SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [DynReActBase, DynReActService, MidTermPlanning, LongTermPlanning, ShortTermPlanning]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pip-audit==2.10.1 cyclonedx-bom==9.0.2
+      - name: Resolve the package environment
+        # Audit and SBOM are produced from the versions actually installed,
+        # not from the version ranges in requirements.txt.
+        run: |
+          mkdir -p reports
+          python -m venv /tmp/pkgenv
+          /tmp/pkgenv/bin/pip install -q -r ${{ matrix.package }}/requirements.txt
+          /tmp/pkgenv/bin/pip freeze --exclude-editable > reports/${{ matrix.package }}-resolved.txt
+      - name: Vulnerability audit
+        # Findings are reported, not blocking, so that an upstream advisory
+        # cannot stop a plant release; they are triaged through Dependabot.
+        continue-on-error: true
+        run: |
+          pip-audit -r reports/${{ matrix.package }}-resolved.txt --no-deps --disable-pip --progress-spinner off \
+            --format json --output reports/${{ matrix.package }}-pip-audit.json || status=$?
+          {
+            echo "### ${{ matrix.package }}: dependency audit"
+            pip-audit -r reports/${{ matrix.package }}-resolved.txt --no-deps --disable-pip --progress-spinner off \
+              --format markdown || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit ${status:-0}
+      - name: Software Bill of Materials
+        if: always()
+        run: |
+          cyclonedx-py environment /tmp/pkgenv/bin/python \
+            --output-format JSON --output-file reports/${{ matrix.package }}-sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supply-chain-${{ matrix.package }}
+          path: reports/
+
+  code:
+    name: Static security analysis and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install bandit==1.9.4 detect-secrets==1.5.0
+      - name: Secret scan (blocking)
+        # Fails when a file contains a credential that is not in the reviewed
+        # baseline (.secrets.baseline). Known test fixtures are recorded there
+        # as false positives.
+        run: git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
+      - name: Bandit (high severity blocks)
+        run: |
+          bandit -r . -x ./.git,./.devcontainer,'*/tests/*' -f json -o bandit-report.json --exit-zero
+          bandit -r . -x ./.git,./.devcontainer,'*/tests/*' --severity-level high --confidence-level high -q
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: code-security-reports
+          path: bandit-report.json

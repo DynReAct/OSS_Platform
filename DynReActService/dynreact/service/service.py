@@ -21,7 +21,7 @@ from pydantic import AliasChoices
 
 from dynreact.app import config, state
 from dynreact.auth.authentication import fastapi_authentication
-from dynreact.base.monitoring import Histogram, PrimitiveMetric, ServiceMetrics
+from dynreact.base.monitoring import Histogram, PrimitiveMetric, ServiceMetrics, ServiceHealth
 from dynreact.service.model import EquipmentTransition, EquipmentTransitionStateful, LotsOptimizationInput, \
     LotsOptimizationResults, TransitionInfo, MaterialTransfer, LongTermPlanningResults, SnapshotExtended, LotExtended
 from dynreact.service.optim_listener import LotsOptimizationListener
@@ -803,6 +803,22 @@ def metrics(username = username) -> PlainTextResponse:
         for sink in lot_sinks.values():
             result += _print_service_metrics(sink.metrics())
     return PlainTextResponse(result)
+
+@fastapi_app.get("/health",
+                tags=["dynreact"],
+                summary="Liveness and readiness of the DynReAct service",
+                description="Unauthenticated probe for container orchestrators and monitoring (e.g. Docker healthcheck, "
+                            "Prometheus blackbox exporter). Status 0 means the service is running and its site model "
+                            "is available; otherwise HTTP 503 is returned with a reason. No plant data is exposed.")
+def health(response: Response) -> ServiceHealth:
+    running_since = datetime.fromtimestamp(start, tz=timezone.utc)
+    try:
+        state.get_site()
+    except Exception as e:
+        response.status_code = 503
+        return ServiceHealth(status=1, reason=f"Site model unavailable: {type(e).__name__}", running_since=running_since)
+    return ServiceHealth(status=0, running_since=running_since)
+
 
 def _print_service_metrics(metrics: ServiceMetrics) -> str:
     prefix = "dynreact_" + metrics.service_id + "_"

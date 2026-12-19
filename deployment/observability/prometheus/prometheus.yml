@@ -1,0 +1,46 @@
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # Application metrics exposed by the DynReAct service at /metrics
+  # (uptime, mid-term optimisation histograms, lot sinks, ...).
+  - job_name: dynreact-service
+    metrics_path: /metrics
+    # When the service runs with LDAP authentication, use a technical
+    # account; the password is read from a file mounted at deploy time.
+    # basic_auth:
+    #   username: svc-monitoring
+    #   password_file: /etc/prometheus/secrets/dynreact_password
+    static_configs:
+      - targets: ["dynreact-service:8000"]
+        labels: {profile: oss}
+
+  # Liveness/readiness probe of /health through the blackbox exporter.
+  - job_name: dynreact-health
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://dynreact-service:8000/health
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # Kafka broker and consumer-group metrics (auction messaging).
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]

@@ -1,0 +1,155 @@
+# Continuous integration on GitHub for the DynReAct OSS platform.
+#
+# Complements the Jenkins pipeline (Jenkinsfile), which builds, publishes and
+# exercises the Short-Term Planning container images against Kafka. This
+# workflow gives fast feedback on every push and pull request directly in
+# GitHub: static analysis, unit tests, code coverage with a minimum threshold,
+# and test reports. Results appear as pull-request checks and in the job
+# summary; coverage and JUnit reports are kept as build artifacts.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Minimum combined line+branch coverage of the Short-Term Planning unit
+  # tests. Measured at 64 % (68 % line coverage) when the gate was introduced;
+  # raise it as tests are added (ratchet), never lower it.
+  STP_COVERAGE_MIN: "60"
+
+jobs:
+  lint:
+    name: Static analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install ruff==0.17.8
+      - name: Blocking checks (syntax errors, undefined names)
+        run: ruff check --isolated --select E9,F63,F7,F82 --output-format github .
+      - name: Full quality report (non-blocking)
+        run: |
+          ruff check --isolated --statistics --exit-zero . > ruff-report.txt
+          {
+            echo "### Ruff quality report"
+            echo '```'
+            tail -n 25 ruff-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruff-report
+          path: ruff-report.txt
+
+  stp-unit:
+    name: Short-Term Planning unit tests and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e DynReActBase -e ShortTermPlanning "pytest>=8,<9" pytest-cov==7.1.0
+      - name: Run unit tests with coverage gate
+        run: |
+          python -m pytest -q -p no:cacheprovider --import-mode=importlib \
+            ShortTermPlanning/tests/unit_tests \
+            --cov=ShortTermPlanning/dynreact --cov-branch \
+            --cov-report=term --cov-report=xml:reports/stp-coverage.xml \
+            --cov-report=html:reports/stp-coverage-html \
+            --junitxml=reports/stp-junit.xml \
+            --cov-fail-under="${STP_COVERAGE_MIN}"
+      - name: Coverage summary
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os, xml.etree.ElementTree as ET
+          path = "reports/stp-coverage.xml"
+          if os.path.exists(path):
+              root = ET.parse(path).getroot()
+              line = float(root.get("line-rate", 0)) * 100
+              branch = float(root.get("branch-rate", 0)) * 100
+              print("### Short-Term Planning coverage")
+              print(f"| Line | Branch | Gate |\n|---|---|---|\n| {line:.1f} % | {branch:.1f} % | {os.environ['STP_COVERAGE_MIN']} % |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stp-test-reports
+          path: reports/
+
+  platform-tests:
+    name: Mid- and long-term planning tests (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Several of these tests predate recent model changes and are being
+    # updated; they run on every change so the trend stays visible, without
+    # blocking merges.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e DynReActBase -e MidTermPlanning -e LongTermPlanning "pytest>=8,<9" pytest-cov==7.1.0
+      - name: Run tests
+        run: |
+          python -m pytest -q -p no:cacheprovider --import-mode=importlib \
+            MidTermPlanning/tests/unittests LongTermPlanning/tests \
+            --cov=MidTermPlanning/dynreact --cov=LongTermPlanning/dynreact \
+            --cov-report=term --cov-report=xml:reports/platform-coverage.xml \
+            --junitxml=reports/platform-junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-test-reports
+          path: reports/
+
+  service-observability:
+    name: Service health and metrics endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e DynReActBase -e DynReActService "pytest>=8,<9"
+      - name: Run tests
+        working-directory: DynReActService
+        run: python -m pytest -q -p no:cacheprovider tests/integrationtests/test_health.py --junitxml=../reports/service-health-junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: service-health-reports
+          path: reports/

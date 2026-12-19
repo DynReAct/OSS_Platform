@@ -137,8 +137,11 @@ node {
           bash -c 'set -euo pipefail
                    pip install -q --target /tmp/qa-tools "pytest-cov==7.1.0"
                    export PYTHONPATH="/tmp/qa-tools:${PYTHONPATH:-}"
+                   # test_auction_model.py covers dynreact.auction (GUI side), which is not
+                   # shipped in the agent image; it runs in the GitHub Actions CI instead.
                    python -m pytest -q -p no:cacheprovider --import-mode=importlib \\
                      /repo/ShortTermPlanning/tests/unit_tests \\
+                     --ignore=/repo/ShortTermPlanning/tests/unit_tests/test_auction_model.py \\
                      --cov=dynreact.shortterm --cov-branch \\
                      --cov-report=term --cov-report=xml:/reports/stp-coverage.xml \\
                      --junitxml=/reports/stp-unit-junit.xml

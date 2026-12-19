@@ -1,4 +1,4 @@
-FROM python:3.12.3 AS builder
+FROM python:3.15.2 AS builder
 LABEL authors="Hector Flores"
 
 # Install system dependencies
@@ -50,7 +50,7 @@ RUN python -m venv /app/.venv && \
     /app/.venv/bin/pip install --no-build-isolation -r requirements.txt ./DynReActBase
 
 
-FROM python:3.12.3
+FROM python:3.15.2
 
 ARG BUILD_DATE=""
 ARG JENKINS_BUILD_ID=""

@@ -1,0 +1,21 @@
+# Route alerts to the plant IT / planning support team. Replace the
+# placeholders at deployment time; credentials are read from files.
+route:
+  receiver: dynreact-support
+  group_by: [alertname, instance]
+  group_wait: 30s
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: dynreact-support
+      repeat_interval: 1h
+
+receivers:
+  - name: dynreact-support
+    email_configs:
+      - to: planning-support@example.org
+        from: dynreact-alerts@example.org
+        smarthost: smtp.example.org:587
+        auth_username: dynreact-alerts@example.org
+        auth_password_file: /etc/alertmanager/secrets/smtp_password
+        send_resolved: true

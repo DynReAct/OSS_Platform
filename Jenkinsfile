@@ -115,6 +115,77 @@ node {
         '''
     }
 
+    // ---------------------------------------------------------------------
+    // Quality gate: unit tests and coverage of the code shipped in the image.
+    // Test failures stop the pipeline before the image is published; coverage
+    // below COVERAGE_MIN marks the build UNSTABLE (visible feedback, ratchet).
+    // Reports are archived with the build and published as JUnit results.
+    // ---------------------------------------------------------------------
+    stage('Unit Tests & Coverage') {
+        env.COVERAGE_MIN = env.COVERAGE_MIN ?: '55'
+        sh '''
+        rm -rf "${WORKSPACE}/reports" && mkdir -p "${WORKSPACE}/reports"
+        docker run --rm --network host \\
+          --user "$(id -u):$(id -g)" \\
+          -v "${WORKSPACE}:/repo:ro" \\
+          -v "${WORKSPACE}/reports:/reports:rw" \\
+          -e HOME=/tmp \\
+          -e PYTHONDONTWRITEBYTECODE=1 \\
+          -e COVERAGE_FILE=/reports/.coverage \\
+          -e COVERAGE_MIN \\
+          "$IMAGE_NAME:$IMAGE_TAG" \\
+          bash -c 'set -euo pipefail
+                   pip install -q --target /tmp/qa-tools "pytest-cov==7.1.0"
+                   export PYTHONPATH="/tmp/qa-tools:${PYTHONPATH:-}"
+                   python -m pytest -q -p no:cacheprovider --import-mode=importlib \\
+                     /repo/ShortTermPlanning/tests/unit_tests \\
+                     --cov=dynreact.shortterm --cov-branch \\
+                     --cov-report=term --cov-report=xml:/reports/stp-coverage.xml \\
+                     --junitxml=/reports/stp-unit-junit.xml
+                   rc=0
+                   python -m coverage report --fail-under="$COVERAGE_MIN" > /reports/coverage-gate.txt || rc=$?
+                   echo "$rc" > /reports/coverage-gate.rc'
+        '''
+        catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+            sh 'tail -n 3 reports/coverage-gate.txt; echo "Coverage gate: ${COVERAGE_MIN}%"; exit "$(cat reports/coverage-gate.rc)"'
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Supply chain: SBOM (CycloneDX) and known-vulnerability audit of the
+    // exact Python environment inside the image, plus a provenance record
+    // linking image, source revision and build. Findings mark the build
+    // UNSTABLE but never block a delivery.
+    // ---------------------------------------------------------------------
+    stage('Supply-chain Audit (SBOM)') {
+        catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+            sh '''
+            mkdir -p "${WORKSPACE}/reports"
+            docker run --rm "$IMAGE_NAME:$IMAGE_TAG" pip freeze --exclude-editable > "${WORKSPACE}/reports/image-resolved.txt"
+            docker image inspect "$IMAGE_NAME:$IMAGE_TAG" --format '{"image_id":"{{.Id}}","created":"{{.Created}}"}' > "${WORKSPACE}/reports/image-inspect.json"
+            printf '{"image":"%s","build_tag":"%s","source_revision":"%s","jenkins_build":"%s"}\\n' \\
+              "$IMAGE_NAME" "$BUILD_IMAGE_TAG" "${OSS_SOURCE_REVISION:-unknown}" "$BUILD_URL" > "${WORKSPACE}/reports/provenance.json"
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \\
+              -v "${WORKSPACE}/reports:/reports:rw" python:3.12-slim \\
+              sh -c 'pip install -q --target /tmp/qa-tools pip-audit==2.10.1 cyclonedx-bom==9.0.2 &&
+                     export PYTHONPATH=/tmp/qa-tools &&
+                     python -m cyclonedx_py requirements /reports/image-resolved.txt \\
+                       --output-format JSON --output-file /reports/image-sbom.cdx.json &&
+                     python -m pip_audit -r /reports/image-resolved.txt --no-deps --disable-pip \\
+                       --progress-spinner off --format json --output /reports/image-pip-audit.json'
+            '''
+        }
+    }
+
+    stage('Publish Quality Reports') {
+        archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true, fingerprint: true
+        try {
+            junit allowEmptyResults: true, testResults: 'reports/*junit*.xml'
+        } catch (err) {
+            echo "[WARN] JUnit publisher not available: ${err}"
+        }
+    }
+
     stage('Tag & Push Image') {
         sh '''
         docker tag "$IMAGE_NAME:$BUILD_IMAGE_TAG" "$LOCAL_REGISTRY$IMAGE_NAME:$BUILD_IMAGE_TAG"

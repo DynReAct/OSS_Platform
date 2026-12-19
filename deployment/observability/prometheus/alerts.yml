@@ -1,0 +1,52 @@
+groups:
+  - name: dynreact-availability
+    rules:
+      - alert: DynReActServiceDown
+        expr: up{job="dynreact-service"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "DynReAct service {{ $labels.instance }} is not reachable"
+          description: "Prometheus cannot scrape /metrics for more than 2 minutes."
+
+      - alert: DynReActHealthCheckFailing
+        expr: probe_success{job="dynreact-health"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "DynReAct /health reports not ready on {{ $labels.instance }}"
+          description: "The service answers but its site model or a dependency is unavailable (HTTP 503)."
+
+      - alert: DynReActServiceRestarted
+        expr: dynreact_uptime_seconds < 300
+        labels: {severity: warning}
+        annotations:
+          summary: "DynReAct service restarted less than 5 minutes ago"
+
+  - name: dynreact-messaging
+    rules:
+      - alert: KafkaBrokerUnavailable
+        expr: kafka_brokers < 1 or absent(kafka_brokers)
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No Kafka broker available for the short-term planning auctions"
+
+      - alert: AuctionConsumerLagHigh
+        expr: sum by (consumergroup, topic) (kafka_consumergroup_lag{topic=~"(?i)dynreact.*"}) > 500
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Consumer group {{ $labels.consumergroup }} lags on {{ $labels.topic }}"
+          description: "Agents are not keeping up with auction messages; schedules may be delayed."
+
+  - name: dynreact-planning
+    rules:
+      - alert: MidTermOptimizationSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, process) (dynreact_midtermplanning_iteration_duration_seconds_bucket)) > 60
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Mid-term optimisation iterations are slow for process {{ $labels.process }}"

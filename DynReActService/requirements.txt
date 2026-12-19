@@ -1,6 +1,6 @@
 # Generic dependencies
 numpy>=2.1.2, <3
-pandas>=2, <3
+pandas>=3.1.2, <4
 
 # FastAPI
 python-dotenv>=1.0.0, <2.0

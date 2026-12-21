@@ -1,0 +1,37 @@
+Batch lot creation for FIN: available order backlog of 144.0t does not cover the target of 150.0t.
+  - Batch MTP next step, objective total_value=26.200000000000003 additive_costs=25.0 lots_count=3.0 transition_costs=22.0 logistic_costs=0.0 weight_deviation=1.2000000000000002 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=25.93333333333333 additive_costs=24.0 lots_count=3.0 transition_costs=21.0 logistic_costs=0.0 weight_deviation=1.9333333333333336 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=20.1 additive_costs=4.5 lots_count=2.0 transition_costs=2.5 logistic_costs=0.0 weight_deviation=15.6 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=31.933333333333334 additive_costs=2.0000000000000018 lots_count=2.0 transition_costs=0.0 logistic_costs=0.0 weight_deviation=29.93333333333333 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=85.85333333333334 additive_costs=10.0 lots_count=2.0 transition_costs=8.0 logistic_costs=0.0 weight_deviation=75.85333333333334 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=32.233333333333334 additive_costs=2.3000000000000025 lots_count=2.0 transition_costs=0.0 logistic_costs=0.3 weight_deviation=29.93333333333333 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=90.52 additive_costs=1.0 lots_count=1.0 transition_costs=0.0 logistic_costs=0.0 weight_deviation=89.52 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=85.85333333333334 additive_costs=10.0 lots_count=2.0 transition_costs=8.0 logistic_costs=0.0 weight_deviation=75.85333333333334 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+  - Batch MTP next step, objective total_value=91.41333333333333 additive_costs=1.0000000000000018 lots_count=1.0 transition_costs=0.0 logistic_costs=0.0 weight_deviation=90.41333333333333 lot_size_deviation=0.0 structure_deviation=None priority_costs=0 assignment_costs=None
+Exception in thread lot-creation:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/threading.py", line 1044, in _bootstrap_inner
+    self.run()
+    ~~~~~~~~^^
+  File "/home/claude/mtp31/OSS_Platform/DynReActService/dynreact/lots_optimization.py", line 117, in run
+    return self._optimization.run(max_iterations=self._iterations, continued=self._continued)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/mtp31/OSS_Platform/MidTermPlanning/dynreact/lotcreation/LotsOptimizerImpl.py", line 269, in run
+    new_planning: ProductionPlanning = self._shuffle(self._state.current_solution, TabuList)
+                                       ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/mtp31/OSS_Platform/MidTermPlanning/dynreact/lotcreation/LotsOptimizerImpl.py", line 404, in _shuffle
+    self._init_assignment_and_log_costs()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/home/claude/mtp31/OSS_Platform/MidTermPlanning/dynreact/lotcreation/LotsOptimizerImpl.py", line 396, in _init_assignment_and_log_costs
+    logistic_costs_by_oder[order.id] = {e: costs.logistic_costs(self._plants[e], order) for e in equipment}
+                                           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/mtp31/OSS_Platform/SampleUseCase/dynreact/cost/CostCalculatorImpl.py", line 296, in logistic_costs
+    return self._logistic_costs_for_order(order, new_equipment.id)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/claude/mtp31/OSS_Platform/SampleUseCase/dynreact/cost/CostCalculatorImpl.py", line 301, in _logistic_costs_for_order
+    for p in o.current_equipment:
+             ^^^^^^^^^^^^^^^^^^^
+TypeError: 'NoneType' object is not iterable
+Batch lot creation job finished for process FIN with 5 orders after 9 iterations and 0 minutes. Id: FIN_202611260959_batch
+  Objective value: 20.1, lots: 2, orders assigned: 3/5, total lot weights: 108.0t (targeted: 150.0t).
+Lot creation batch job exiting

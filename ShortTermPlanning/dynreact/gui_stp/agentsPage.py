@@ -18,8 +18,10 @@ from dynreact.auction.auction import Auction, JobStatus
 
 from dynreact.gui_stp.agents_state import AgentsState
 from dynreact.app import state
-from dynreact.base.model import Material, Snapshot
+from dynreact.base.impl.DatetimeUtils import DatetimeUtils
+from dynreact.base.model import Material, Order, Snapshot
 from dynreact.gui.dash_app import app
+from dynreact.gui.gui_utils import GuiUtils
 from dynreact.shortterm.common import KeySearch, delete_topics, create_callback_consumer
 from dynreact.shortterm.short_term_planning import (
     create_auction,
@@ -91,8 +93,12 @@ BASE_COLUMNS = {
     ],
     "Materials": [
         {"field": "id", "headerName": "Material"},
-        {"field": "order", "headerName": "Order"},
+        {"field": "order", "headerName": "Order", "pinned": True},
         {"field": "weight", "headerName": "Weight (t)", "filter": NUMBER_FILTER},
+        {"field": "target_weight", "headerName": "Order Weight (t)", "filter": NUMBER_FILTER},
+        {"field": "due_date", "headerName": "Due Date", "filter": "agDateColumnFilter"},
+        {"field": "priority", "headerName": "Priority", "filter": NUMBER_FILTER},
+        {"field": "allowed_equipment", "headerName": "Allowed Equipment"},
         {"field": "lot_start_time", "headerName": "Lot Start"},
         {"field": "lot_end_time", "headerName": "Lot End"},
     ],
@@ -111,9 +117,9 @@ else:
     state.set_stp_config()
 
 
-def _get_page_context() -> tuple[object | None, list[str], object | None]:
-    """Return the current snapshot identifier, equipment names, and snapshot object."""
-    current = state.get_snapshot_provider().current_snapshot_id()
+def _get_page_context(selected_snapshot: str | None = None) -> tuple[object | None, list[str], object | None]:
+    """Return the identifier of the selected snapshot, or the latest one, equipment names, and snapshot object."""
+    current = DatetimeUtils.parse_date(selected_snapshot) or state.get_snapshot_provider().current_snapshot_id()
     res_lst = [j.name_short for j in state.get_site().get_process_all_equipment()]
     snapshot = state.get_snapshot(current) if current is not None else state.get_snapshot()
     return current, res_lst, snapshot
@@ -142,9 +148,9 @@ def _filter_results_to_selected_equipment(results: dict[str, Any], selected_equi
     return {names[str(equipment)]: jobs for equipment, jobs in results.items() if str(equipment) in names}
 
 
-def _new_auction() -> Auction:
-    """Return an empty auction for the current snapshot and site equipment."""
-    current, res_lst, _ = _get_page_context()
+def _new_auction(selected_snapshot: str | None = None) -> Auction:
+    """Return an empty auction for the selected snapshot and site equipment."""
+    current, res_lst, _ = _get_page_context(selected_snapshot)
     return Auction(all_equip=res_lst, equip=[],
                    snapshot=cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z") if current is not None else "")
 
@@ -405,7 +411,7 @@ def _coils_by_equipment_order(snapshot: Snapshot, equipment_ids: set[int]) -> di
     return groups
 
 
-def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
+def _rows_for_equipment(snapshot: Snapshot, snapshot_id: Any, equipment_name: str, matype: str,
                         tr: dict[str, str] | None = None) -> list[dict]:
     """
     Compute the grid rows of one equipment tab.
@@ -416,6 +422,7 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
     ones without lot at the end.
 
     :param Snapshot snapshot: Snapshot to read the materials and orders from.
+    :param datetime snapshot_id: Identifier of the snapshot in the snapshot provider.
     :param str equipment_name: Short name of the equipment.
     :param str matype: Either Orders or Materials.
     :return: Rows for the AG Grid.
@@ -426,10 +433,9 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
     if equipment is None:
         return []
     coils = [coil for coil in snapshot.material if coil.current_equipment == equipment.id]
-    current, _, _ = _get_page_context()
     try:
         material_times = state.get_snapshot_provider().get_material_lot_times(
-            snapshot=current, material=[coil.id for coil in coils]) or {}
+            snapshot=snapshot_id, material=[coil.id for coil in coils]) or {}
     except NotImplementedError:  # Snapshot providers without lot times
         material_times = {}
     times = {coil.id: material_times.get(coil.id, {}).get(equipment.process) for coil in coils}
@@ -441,6 +447,17 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
             "lot_end_time": max(t.end for t in found).isoformat() if found else None,
         }
 
+    def order_fields(order: Order | None) -> dict:
+        if order is None:
+            return {}
+        return {
+            "target_weight": order.target_weight,
+            "due_date": order.due_date.isoformat() if order.due_date else None,
+            "priority": order.priority,
+            "allowed_equipment": ", ".join(
+                e.name_short for e in (site.get_equipment(eid) for eid in order.allowed_equipment) if e is not None),
+        }
+
     rows = []
     if matype == "Materials":
         for coil in coils:
@@ -448,6 +465,7 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
                 continue
             props = _properties(coil, "properties")
             rows.append({"id": coil.id, "order": coil.order, "weight": coil.weight,
+                         **order_fields(snapshot.get_order(coil.order)),
                          **lot_times([coil]), **{_property_field(k): v for k, v in props.items()},
                          "_props": list(props), "source_equipment": equipment_name, "_mode": matype})
     else:
@@ -462,11 +480,7 @@ def _rows_for_equipment(snapshot: Snapshot, equipment_name: str, matype: str,
             rows.append({
                 "id": order.id,
                 "weight": sum(coil.weight or 0.0 for coil in group),
-                "target_weight": order.target_weight,
-                "due_date": order.due_date.isoformat() if order.due_date else None,
-                "priority": order.priority,
-                "allowed_equipment": ", ".join(
-                    e.name_short for e in (site.get_equipment(eid) for eid in order.allowed_equipment) if e is not None),
+                **order_fields(order),
                 **lot_times(group),
                 "uncomplete_order": _text(tr, "yes", "Yes") if coils_per_order[order_id] > len(group) else "",
                 **{_property_field(k): v for k, v in props.items()},
@@ -508,18 +522,18 @@ def _auction_material_weights(snapshot: Snapshot, matype: str, selected: set[tup
     return weights
 
 
-def generate_page_header(snpshot: Any) -> Any:
+def generate_page_header() -> Any:
     """
-    Generates the page header section.
+    Generates the page header section, with the snapshot selector.
 
-    :param str snpshot: Timestamp for the current snapshot.
     :return: Page header HTML component.
     :rtype: dash.html.Div
     """
     return html.Div([
         dcc.Location(id="agents-url", refresh=False),
         html.H1("Short term planning", id="agp-title"),
-        html.H2(f"Snapshot: {snpshot}", id="ag-page"),
+        html.H2(["Snapshot: ", GuiUtils.create_snapshots_selector_prev_next(translations_key)], id="ag-page",
+                style={"display": "flex", "columnGap": "0.5em"}),
         html.Br()
     ])
 
@@ -723,7 +737,6 @@ def layout(*args: Any, **kwargs: Any) -> Any:
     :rtype: dash.html.Div
     """
     current, res_lst, _ = _get_page_context()
-    snpshot = cast(Any, current).strftime("%Y-%m-%dT%H:%M:%S%z") if current is not None else 'None'
     equipment_names = res_lst if current is not None else []
     procs = state.get_site().processes
     first_process = procs[0].name_short if procs else None
@@ -747,7 +760,7 @@ def layout(*args: Any, **kwargs: Any) -> Any:
         dcc.Store(id='has_initialized_session', data=False),
         dcc.Store(id='auction-store', storage_type="memory"),
         dcc.Store(id='active-equipment-tab', data=None),
-        generate_page_header(snpshot),
+        generate_page_header(),
         generate_material_type_section(),
         html.Br(),
         html.Div([
@@ -875,15 +888,18 @@ def update_tabs_ui(active_tab: Any, checkbox_values: Any, selected_process: Any,
     Output({"type": "last-order-dd", "equipment": ALL}, "value"),
     Input('process-selector', 'value'),
     Input('ag-matypes', 'value'),
+    Input('selected-snapshot', 'data'),
     State({"type": "schedule-checkbox", "equipment": ALL}, "id"),
     prevent_initial_call=True
 )
-def clear_selections(selected_process: Any, matype: Any, checkbox_ids: Any) -> Any:
+def clear_selections(selected_process: Any, matype: Any, selected_snapshot: str | None, checkbox_ids: Any) -> Any:
     """
-    Clear the schedule checkboxes, the grid selections and the last orders when the process or the mode changes.
+    Clear the schedule checkboxes, the grid selections and the last orders when the process, the mode or the
+    snapshot changes.
 
     :param str selected_process: Newly selected planning process.
     :param str matype: Either Orders or Materials.
+    :param str selected_snapshot: Newly selected snapshot.
     :param list checkbox_ids: Pattern-matched ids of the schedule checkboxes.
     :return: Tuple of checkbox values, selections and last orders, one per equipment.
     :rtype: tuple
@@ -898,18 +914,21 @@ def clear_selections(selected_process: Any, matype: Any, checkbox_ids: Any) -> A
     Output({"type": "last-order-dd", "equipment": ALL}, "options"),
     Input("active-equipment-tab", "data"),
     Input('ag-matypes', 'value'),
+    Input('selected-snapshot', 'data'),
     State({"type": "equipment-raw-data", "equipment": ALL}, "id"),
     State({"type": "equipment-raw-data", "equipment": ALL}, "data"),
     State("lang", "data"),
     prevent_initial_call="initial_duplicate",
 )
-def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, existing_rows: Any,
-                               lang: str | None = None) -> Any:
+def load_active_equipment_rows(active_tab: Any, matype: Any, selected_snapshot: str | None, raw_data_ids: Any,
+                               existing_rows: Any, lang: str | None = None) -> Any:
     """
-    Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode.
+    Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode
+    and snapshot.
 
     :param str active_tab: Equipment short name of the active tab.
     :param str matype: Either Orders or Materials.
+    :param str selected_snapshot: Snapshot selected in the GUI.
     :param list raw_data_ids: Pattern-matched ids of the raw-data stores.
     :param list existing_rows: Current rows held by each raw-data store.
     :param str lang: Selected language code.
@@ -919,13 +938,15 @@ def load_active_equipment_rows(active_tab: Any, matype: Any, raw_data_ids: Any, 
     no_updates = [dash.no_update for _ in raw_data_ids]
     if not active_tab:
         return no_updates, no_updates, no_updates
+    current, _, snapshot = _get_page_context(selected_snapshot)
+    snapshot_key = str(current)
     if any(rid["equipment"] == active_tab and rows and rows[0].get("_mode") == matype
-           for rid, rows in zip(raw_data_ids, existing_rows)):
+           and rows[0].get("_snapshot") == snapshot_key for rid, rows in zip(raw_data_ids, existing_rows)):
         return no_updates, no_updates, no_updates
 
-    _, _, snapshot = _get_page_context()
     tr = Localization.get_translation(lang, translations_key)
-    row_data = _rows_for_equipment(snapshot, active_tab, matype, tr) if snapshot is not None else []
+    row_data = _rows_for_equipment(snapshot, current, active_tab, matype, tr) if snapshot is not None else []
+    row_data = [{**row, "_snapshot": snapshot_key} for row in row_data]
     columns = _column_defs(matype, row_data, tr)
     options = [{"label": str(row["id"]), "value": str(row["id"])} for row in row_data]
 
@@ -1020,13 +1041,15 @@ def update_grid_logic(last_order_id: Any, schedule_checkbox_val: Any, raw_data: 
     State('preserve-assigned', 'value'),
     State('ag-clock-start', 'value'),
     State('lang', 'data'),
+    State('selected-snapshot', 'data'),
     prevent_initial_call=True
 )
 def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_end: Any, ag_restart: Any,
                            reftxt: Any, matype: Any, checkbox_values: Any, checkbox_ids: Any, all_selected_rows: Any,
                            start_time_values: Any, start_time_ids: Any, target_tons_values: Any,
                            target_tons_ids: Any, auction_data: Any, preserve_assigned: Any,
-                           auction_start: str | None = None, lang: str | None = None) -> Any:
+                           auction_start: str | None = None, lang: str | None = None,
+                           selected_snapshot: str | None = None) -> Any:
     """
     Handles all auction-related actions based on button clicks.
 
@@ -1048,10 +1071,11 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
     :param preserve_assigned: Value of the Preserve assigned orders checkbox.
     :param auction_start: Auction clock start.
     :param lang: Selected language code.
+    :param selected_snapshot: Snapshot selected in the GUI.
     :return: Tuple with updated UI states and data.
     :rtype: tuple
     """
-    auction = Auction.model_validate_json(auction_data) if auction_data else _new_auction()
+    auction = Auction.model_validate_json(auction_data) if auction_data else _new_auction(selected_snapshot)
     triggered_id = ctx.triggered_id
     tr = Localization.get_translation(lang, translations_key)
 
@@ -1071,7 +1095,7 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
             ag_create, reftxt, matype, selected, plnts, auction,
             {eq: tons for eq, tons in target_tons.items() if eq in plnts},
             {eq: start for eq, start in start_times.items() if eq in plnts and start is not None},
-            bool(preserve_assigned), _normalize_start_time_value(auction_start), tr,
+            bool(preserve_assigned), _normalize_start_time_value(auction_start), tr, selected_snapshot,
         )
     # The auction keeps the reference it was created with, even if the field is edited afterwards.
     reftxt = auction.code or reftxt
@@ -1090,7 +1114,7 @@ def handle_auction_actions(ag_create: Any, ag_start: Any, ag_refresh: Any, ag_en
 def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[tuple[str, str]], plnts: list[str],
                         auction: Auction, target_tons: dict[str, Any], start_times: dict[str, datetime.datetime],
                         preserve_assigned: bool = False, auction_start: datetime.datetime | None = None,
-                        tr: dict[str, str] | None = None) -> Any:
+                        tr: dict[str, str] | None = None, selected_snapshot: str | None = None) -> Any:
     """
     Handles the logic when the 'Create Auction' button is clicked.
 
@@ -1105,11 +1129,12 @@ def handle_create_click(ag_create: Any, reftxt: Any, matype: str, selected: set[
     :param preserve_assigned: If True, materials assigned to a scheduled equipment only bid to that equipment.
     :param auction_start: Auction clock start.
     :param tr: Translations of the page, None for English.
+    :param selected_snapshot: Snapshot selected in the GUI.
     :return: Tuple containing the auction status message, styling options,
              tabs, and serialized auction.
     :rtype: tuple
     """
-    current, _, snapshot = _get_page_context()
+    current, _, snapshot = _get_page_context(selected_snapshot)
     if snapshot is None or current is None:
         text = _text(tr, "msg_no_snapshot", "No active snapshot is available to resolve the selection.")
         return text, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
@@ -1579,3 +1604,6 @@ def update_radio_options_localization(lang: str) -> Any:
         {'label': Localization.get_value(translation, "label_materials", "Materials"), 'value': 'Materials'},
         {'label': Localization.get_value(translation, "label_orders", "Orders"), 'value': 'Orders'}
     ]
+
+
+GuiUtils.create_snapshot_callbacks(translations_key)

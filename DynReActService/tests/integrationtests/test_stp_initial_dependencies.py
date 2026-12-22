@@ -46,9 +46,10 @@ r = client.post('/_dash-update-component', json=dict(
     outputs=[[dict(id=store, property='data')],
              [dict(id=grid, property='columnDefs')], [dict(id=last, property='options')]],
     inputs=[dict(id='active-equipment-tab', property='data', value='FIN01'),
-            dict(id='ag-matypes', property='value', value='Orders')],
-    state=[[dict(id=store, property='id', value=store)], [dict(id=store, property='data', value=None)],
-           dict(id='lang', property='data', value='es')],
+            dict(id='ag-matypes', property='value', value='Orders'),
+            dict(id='selected-snapshot', property='data', value=None),
+            dict(id='lang', property='data', value='es')],
+    state=[[dict(id=store, property='id', value=store)], [dict(id=store, property='data', value=None)]],
     changedPropIds=['active-equipment-tab.data']))
 assert r.status_code == 200, r.data
 rows = next(v['data'] for v in r.json['response'].values() if 'data' in v)

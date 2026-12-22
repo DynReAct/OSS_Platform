@@ -267,7 +267,7 @@ def _result_grid(jobs: list[dict], tr: dict[str, str] | None = None) -> tuple[li
                  if isinstance(value, (int, float)) and not isinstance(value, bool)}
         props = _properties(job, "material_properties")
         row = {
-            "position": position, "id": job.get("id"), "auction_material_id": job.get("auction_material_id"),
+            "position": position, "id": job.get("id"), "auction_material_id": ", ".join(job.get("auction_order_materials") or [str(job.get("auction_material_id") or "")]),
             "round": job.get("round"), "auction_weight_tons": job.get("auction_weight_tons"),
             "target_weight": job.get("target_weight"), "due_date": job.get("due_date"),
             "priority": job.get("priority"), "_costs": list(costs), "_props": list(props),
@@ -278,7 +278,7 @@ def _result_grid(jobs: list[dict], tr: dict[str, str] | None = None) -> tuple[li
     columns = [
         {"field": "position", "headerName": "#", "pinned": True, "filter": NUMBER_FILTER},
         {"field": "id", "headerName": "Order", "pinned": True},
-        {"field": "auction_material_id", "headerName": "Material"},
+        {"field": "auction_material_id", "headerName": "Material", "wrapText": True, "autoHeight": True},
         {"field": "round", "headerName": "Round"},
         {"field": "auction_weight_tons", "headerName": "Weight auctioned (t)", "filter": NUMBER_FILTER},
         {"field": "target_weight", "headerName": "Order Weight (t)", "filter": NUMBER_FILTER},
@@ -915,23 +915,23 @@ def clear_selections(selected_process: Any, matype: Any, selected_snapshot: str 
     Input("active-equipment-tab", "data"),
     Input('ag-matypes', 'value'),
     Input('selected-snapshot', 'data'),
+    Input("lang", "data"),
     State({"type": "equipment-raw-data", "equipment": ALL}, "id"),
     State({"type": "equipment-raw-data", "equipment": ALL}, "data"),
-    State("lang", "data"),
     prevent_initial_call="initial_duplicate",
 )
-def load_active_equipment_rows(active_tab: Any, matype: Any, selected_snapshot: str | None, raw_data_ids: Any,
-                               existing_rows: Any, lang: str | None = None) -> Any:
+def load_active_equipment_rows(active_tab: Any, matype: Any, selected_snapshot: str | None, lang: str | None,
+                               raw_data_ids: Any, existing_rows: Any) -> Any:
     """
-    Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode
-    and snapshot.
+    Load the rows and columns of the active equipment tab, unless they are already loaded for the current mode,
+    snapshot and language.
 
     :param str active_tab: Equipment short name of the active tab.
     :param str matype: Either Orders or Materials.
     :param str selected_snapshot: Snapshot selected in the GUI.
+    :param str lang: Selected language code.
     :param list raw_data_ids: Pattern-matched ids of the raw-data stores.
     :param list existing_rows: Current rows held by each raw-data store.
-    :param str lang: Selected language code.
     :return: Tuple of raw-data, grid columns and last-order options, one entry per equipment.
     :rtype: tuple
     """
@@ -941,12 +941,12 @@ def load_active_equipment_rows(active_tab: Any, matype: Any, selected_snapshot: 
     current, _, snapshot = _get_page_context(selected_snapshot)
     snapshot_key = str(current)
     if any(rid["equipment"] == active_tab and rows and rows[0].get("_mode") == matype
-           and rows[0].get("_snapshot") == snapshot_key for rid, rows in zip(raw_data_ids, existing_rows)):
+           and rows[0].get("_snapshot") == snapshot_key and rows[0].get("_lang") == lang for rid, rows in zip(raw_data_ids, existing_rows)):
         return no_updates, no_updates, no_updates
 
     tr = Localization.get_translation(lang, translations_key)
     row_data = _rows_for_equipment(snapshot, current, active_tab, matype, tr) if snapshot is not None else []
-    row_data = [{**row, "_snapshot": snapshot_key} for row in row_data]
+    row_data = [{**row, "_snapshot": snapshot_key, "_lang": lang} for row in row_data]
     columns = _column_defs(matype, row_data, tr)
     options = [{"label": str(row["id"]), "value": str(row["id"])} for row in row_data]
 
@@ -983,6 +983,7 @@ def update_grid_logic(last_order_id: Any, schedule_checkbox_val: Any, raw_data: 
     if not raw_data:
         return [], [], dash.no_update
 
+    trigger_type = ctx.triggered_id.get("type") if ctx.triggered_id else None
     is_target = bool(schedule_checkbox_val and "scheduled" in schedule_checkbox_val)
     last_order_index = -1
     new_start_time = dash.no_update
@@ -996,8 +997,9 @@ def update_grid_logic(last_order_id: Any, schedule_checkbox_val: Any, raw_data: 
                     new_start_time = (datetime.datetime.fromisoformat(end_time).astimezone()
                                       .replace(tzinfo=None).isoformat(timespec="seconds"))
                 break
+    if trigger_type == "equipment-raw-data":  # Reloading the rows keeps the available-from time
+        new_start_time = dash.no_update
 
-    trigger_type = ctx.triggered_id.get("type") if ctx.triggered_id else None
     just_targeted = is_target and trigger_type == "schedule-checkbox"
     just_untargeted = not is_target and trigger_type == "schedule-checkbox"
     selected_ids = {str(r.get("id")) for r in (current_selected_rows or [])}
@@ -1273,6 +1275,13 @@ def handle_refresh_click(ag_refresh: Any, reftxt: Any, auction: Any, tr: dict[st
 
     res = normalize_auction_results(res)
     res = _filter_results_to_selected_equipment(res, auction.equip)
+    if auction.matype == "Orders":
+        _, _, snapshot = _get_page_context(auction.snapshot)
+        for job in (job for jobs in res.values() for job in jobs):
+            coil = snapshot.get_material(job.get("auction_material_id")) if snapshot is not None else None
+            if coil is not None:
+                job["auction_order_materials"] = [m.id for m in snapshot.material if m.order == coil.order
+                                                  and m.current_equipment == coil.current_equipment]
     auction.auction_status = JobStatus.R
     if res or not auction.resul:
         auction.set_resul(res)

@@ -3,14 +3,14 @@ import pickle
 from datetime import datetime, timezone
 import glob
 from pathlib import Path
-from typing import Literal, Iterator
+from typing import Literal, Iterator, Sequence
 
 import pandas as pd
 
 from dynreact.base.NotApplicableException import NotApplicableException
 from dynreact.base.SnapshotProvider import SnapshotProvider
 from dynreact.base.impl.DatetimeUtils import DatetimeUtils
-from dynreact.base.model import Snapshot, Site, Equipment, Process, Material, Order, Lot
+from dynreact.base.model import Snapshot, Site, Equipment, Process, Material, Order, Lot, LotTimes
 
 
 class FileSnapshotProvider(SnapshotProvider):
@@ -37,6 +37,7 @@ class FileSnapshotProvider(SnapshotProvider):
         Path(self._folder).mkdir(parents=True, exist_ok=True)
         self._snapshot_ids: dict[str, datetime] = {}
         self._snapshots: dict[datetime, Snapshot] = {}
+        self._material_lot_times: dict[datetime, dict[str, dict[str, LotTimes]]] = {}
         self._snapshot_index_complete: bool = False
         self._latest_snapshot_file: str | None = None
         self._latest_snapshot_id: datetime | None = None
@@ -175,15 +176,48 @@ class FileSnapshotProvider(SnapshotProvider):
         snapshot = Snapshot.parse_file(fl, *args, **kwargs)
         return snapshot
 
+    def get_order_lot_times(self, snapshot: datetime | None = None, order: str|Sequence[str]|None=None) -> dict[str, dict[str, LotTimes]]|None:
+        snap = self.load(time=snapshot)
+        if snap is None or not self._material_lot_times.get(snap.timestamp):
+            raise NotImplementedError
+        order_ids = (order, ) if isinstance(order, str) else order
+        return {o.id: {process: LotTimes(id=o.id, process=process, start=start, end=end, processing_time=end-start)
+                       for process, (start, end) in o.lot_start_end_times.items()}
+                for o in snap.orders if o.lot_start_end_times and (order_ids is None or o.id in order_ids)}
+
+    def get_material_lot_times(self, snapshot: datetime | None = None, material: str|Sequence[str]|None=None) -> dict[str, dict[str, LotTimes]]|None:
+        snap = self.load(time=snapshot)
+        times = self._material_lot_times.get(snap.timestamp) if snap is not None else None
+        if not times:
+            raise NotImplementedError
+        if material is None:
+            return times
+        if isinstance(material, str):
+            material = (material, )
+        return {m: times[m] for m in material if m in times}
+
+    @staticmethod
+    def _parse_time(value: str|float|None, timestamp: datetime, field: str, row_id: str) -> datetime|None:
+        """Parse an absolute date or an offset to the snapshot timestamp, such as +2h; empty values return None"""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        value = value.strip()
+        offset = DatetimeUtils.parse_duration(value[1:]) if value.startswith("+") else None
+        result = timestamp + offset if offset is not None else DatetimeUtils.parse_date(value)
+        if result is None:
+            raise Exception(f"Invalid {field} {value} for {row_id}, expected a date or +<n> with unit s, m, h, d or w")
+        return result
+
     def _read_csv(self, file: str, timestamp: datetime) -> Snapshot:
-        frame: pd.DataFrame = pd.read_csv(file, sep=";", dtype={"id": str, "order": str, "process": "Int64", "order_position": "Int64"})
+        frame: pd.DataFrame = pd.read_csv(file, sep=";", dtype={"id": str, "order": str, "process": "Int64", "order_position": "Int64",
+                                                                "order_priority": "Int64", "lot": str, "lot_start": str, "lot_end": str})
         col_names = frame.columns
         material_cols: dict[str, int] = {c[len("material_"):]: idx for idx, c in enumerate(col_names) if c.startswith("material_")}
         plants: dict[str, Equipment] = {p.name_short: p for p in self._site.equipment}
         processes: list[Process] = self._site.processes
         coils: list[Material] = []
         orders: dict[str, Order] = {}
-        lots: dict[int, list[Lot]] = {}
+        lot_materials: dict[tuple[int, str], list[tuple[Material, datetime, datetime]]] = {}
         # inline_coils: dict[int, list[InlineCoil]] = {}
         categories = self._site.material_categories
 
@@ -205,21 +239,21 @@ class FileSnapshotProvider(SnapshotProvider):
                          current_process=process_id, current_process_name=process.name_short,
                          weight=weight, order_position=int(row.order_position), current_storage=row.storage)
             coils.append(c)
+            lot_start = self._parse_time(getattr(row, "lot_start", None), timestamp, "lot_start", f"material {row.id}")
+            lot_end = self._parse_time(getattr(row, "lot_end", None), timestamp, "lot_end", f"material {row.id}")
+            lot = getattr(row, "lot", None)
+            if plant is not None and isinstance(lot, str) and lot_start is not None and lot_end is not None:
+                lot_materials.setdefault((plant, lot), []).append((c, lot_start, lot_end))
             o = orders.get(order)
-            # TODO lots, inline coils, etc
+            # TODO inline coils, etc
             if o is None:
                 allowed_plants = [int(p) for p in row.allowed_plants.split(",")]
-                due = getattr(row, "order_due_date", None)
-                due_date = None
-                if isinstance(due, str) and due.strip():
-                    due = due.strip()
-                    offset = DatetimeUtils.parse_duration(due[1:]) if due.startswith("+") else None
-                    due_date = timestamp + offset if offset is not None else DatetimeUtils.parse_date(due)
-                    if due_date is None:
-                        raise Exception(f"Invalid order_due_date {due} for order {order}, expected a date or +<n> with unit s, m, h, d or w")
+                due_date = self._parse_time(getattr(row, "order_due_date", None), timestamp, "order_due_date", f"order {order}")
+                priority = getattr(row, "order_priority", None)
                 o = Order(id=order, due_date=due_date, current_processes=[process_id], allowed_equipment=allowed_plants,
                           active_processes={process_id: "PENDING"}, actual_weight=weight,
                           target_weight=float(row.order_weight), material_classes={},
+                          priority=int(priority) if pd.notna(priority) else 0,
                           material_properties={col: row[idx] for col, idx in material_cols.items()})
                 for cat in categories:
                     clzz = self.material_class_for_order(o, cat)
@@ -239,8 +273,31 @@ class FileSnapshotProvider(SnapshotProvider):
                         o.current_equipment = []
                     if plant not in o.current_equipment:
                         o.current_equipment.append(plant)
-        # TODO lots, inline_coils?
-        snapshot = Snapshot(timestamp=timestamp, orders=list(orders.values()), material=coils, lots={}, inline_material={})
+        plant_processes: dict[int, str] = {p.id: p.process for p in self._site.equipment}
+        lots: dict[int, list[Lot]] = {}
+        material_lot_times: dict[str, dict[str, LotTimes]] = {}
+        for (plant, lot_id), entries in sorted(lot_materials.items(), key=lambda lot: min(start for _, start, _ in lot[1])):
+            process_name = plant_processes[plant]
+            order_times: dict[str, tuple[datetime, datetime]] = {}
+            material_weights: dict[str, float] = {}
+            for coil, start, end in sorted(entries, key=lambda e: e[1]):
+                first, last = order_times.get(coil.order, (start, end))
+                order_times[coil.order] = (min(first, start), max(last, end))
+                for clzz in orders[coil.order].material_classes.values():
+                    material_weights[clzz] = material_weights.get(clzz, 0.) + coil.weight
+                material_lot_times[coil.id] = {process_name: LotTimes(id=coil.id, process=process_name, start=start, end=end, processing_time=end-start)}
+            for idx, (order_id, times) in enumerate(order_times.items()):
+                o = orders[order_id]
+                o.lots = {**(o.lots or {}), process_name: lot_id}
+                o.lot_positions = {**(o.lot_positions or {}), process_name: idx + 1}
+                o.lot_start_end_times = {**(o.lot_start_end_times or {}), process_name: times}
+            lots.setdefault(plant, []).append(
+                Lot(id=lot_id, equipment=plant, active=True, status=1, orders=list(order_times),
+                    weight=sum(coil.weight for coil, _, _ in entries), material_weights=material_weights,
+                    start_time=min(start for _, start, _ in entries), end_time=max(end for _, _, end in entries)))
+        self._material_lot_times[timestamp] = material_lot_times
+        # TODO inline_coils?
+        snapshot = Snapshot(timestamp=timestamp, orders=list(orders.values()), material=coils, lots=lots, inline_material={})
         return snapshot
 
     def store(self, snapshot: Snapshot, *args, **kwargs):  # TODO json
